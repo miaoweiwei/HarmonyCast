@@ -1,0 +1,84 @@
+export interface CastStartConfig {
+  name?: string;
+  mac?: string;
+  keyfile?: string;
+  width?: number;
+  height?: number;
+  refreshRate?: number;
+  maxFps?: number;
+  overscanned?: number;
+  /** Local playback only: 0 silences output without rejecting AirPlay audio. */
+  audioEnabled?: number;
+  pin?: number;
+  h265?: number;
+  logLevel?: number;
+}
+
+export interface VideoInfo {
+  isH265: number;
+  width: number;
+  height: number;
+  widthSource: number;
+  heightSource: number;
+  xOffset: number;
+  yOffset: number;
+}
+
+export interface AudioFormat {
+  ct: number;
+  samplesPerFrame: number;
+  sampleRate: number;
+  channels: number;
+}
+
+export interface AudioFrame {
+  data: ArrayBuffer;
+  ct: number;
+  pts: number;
+}
+
+export interface CastStats {
+  nativeReady: boolean;
+  nativeBusy: boolean;
+  nativeStatus: number;
+  nativeRequestId: number;
+  nativeCompletedId: number;
+  nativeSession: number;
+  nativeRequestedWidth: number;
+  nativeRequestedHeight: number;
+  requestedWidth: number;
+  requestedHeight: number;
+  offeredWidth: number;
+  offeredHeight: number;
+  connections: number;
+  videoFrames: number;
+  audioFrames: number;
+  decodedFrames: number;
+  width: number;
+  height: number;
+  codec: number;
+}
+
+export interface CastCallbacks {
+  onVideoInfo?: (info: VideoInfo) => void;
+  onAudioFormat?: (fmt: AudioFormat) => void;
+  onAudioFrame?: (frame: AudioFrame) => void;
+  onConnCount?: (count: number) => void;
+  onClient?: (name: string, model: string, deviceId: string) => void;
+  onMirrorRunning?: (running: boolean) => void;
+  onLog?: (level: number, msg: string) => void;
+}
+
+export const start: (config: CastStartConfig) => number;
+export const stop: () => void;
+export const setAudioEnabled: (enabled: boolean) => boolean;
+/** Update the next display handshake without interrupting existing media. */
+export const setDisplaySize: (width: number, height: number) => boolean;
+/** 0 queues native AirPlay updateDisplayInfo; a reply is not an exact-size guarantee. */
+export const requestDisplayUpdate: (width: number, height: number) => number;
+export const isRunning: () => boolean;
+export const getStats: () => CastStats;
+export const getServiceName: () => string;
+export const getHttpPort: () => number;
+export const setSurface: (surfaceId: number) => number;
+export const setCallbacks: (callbacks: CastCallbacks) => void;

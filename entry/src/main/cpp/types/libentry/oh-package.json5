@@ -1,0 +1,6 @@
+{
+  "name": "libentry.so",
+  "version": "1.0.0",
+  "description": "HarmonyCast native receiver declarations",
+  "types": "./Index.d.ts"
+}

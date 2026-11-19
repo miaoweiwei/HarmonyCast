@@ -1,0 +1,4 @@
+# Preserve upstream formatting and licence texts without rewriting vendor imports.
+entry/src/main/cpp/uxplay-lib/** -whitespace
+entry/src/main/cpp/libplist/** -whitespace
+licenses/** -whitespace

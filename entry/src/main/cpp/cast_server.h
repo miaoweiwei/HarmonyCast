@@ -1,0 +1,48 @@
+#ifndef CAST_SERVER_H
+#define CAST_SERVER_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct cast_config_s {
+    const char *name;          /* friendly name shown in the AirPlay device list */
+    const char *mac;           /* device id as aa:bb:cc:dd:ee:ff */
+    const char *keyfile;       /* path of the persistent ed25519 key (may be "") */
+    int width;                 /* requested mirror width, 0 = 1920 */
+    int height;                /* requested mirror height, 0 = 1080 */
+    int refresh_rate;          /* 0 = 60 */
+    int max_fps;               /* 0 = 30 */
+    int overscanned;           /* 0 = off */
+    int audio_enabled;         /* 0 = local mute; AirPlay audio transport stays active */
+    int pin;                   /* 0 = no pin/password */
+    int h265;                  /* 1 = advertise HEVC support */
+    int log_level;             /* 0..8, 6 = info, 7 = debug */
+    int tcp_ports[3];          /* {mirror_data, raop, airplay}; 0 = dynamic */
+    int udp_ports[3];          /* {timing, control, data}; 0 = dynamic */
+} cast_config_t;
+
+/* 0 on success, negative on failure. */
+int cast_start(const cast_config_t *config);
+void cast_stop(void);
+int cast_is_running(void);
+/* Update only the next /info handshake; the current media session stays intact. */
+int cast_set_display_size(int width, int height);
+void cast_get_display_sizes(int *requested_width, int *requested_height,
+                            int *offered_width, int *offered_height);
+
+/* Echo back the DNS-SD TXT records so ArkTS can publish them via @ohos.net.mdns. */
+const char *cast_get_raop_txt(int *len);
+const char *cast_get_airplay_txt(int *len);
+const char *cast_get_service_name(void);
+const char *cast_get_service_host(void);   /* "aa:bb:cc:dd:ee:ff@Name" for _raop._tcp */
+int cast_get_http_port(void);
+
+/* Statistics for the UI. */
+void cast_get_stats(int *connections, int *video_frames, int *audio_frames,
+                    int *width, int *height, int *codec);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

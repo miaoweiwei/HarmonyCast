@@ -1,0 +1,71 @@
+# HarmonyCast
+
+HarmonyOS 原生 AirPlay 接收器原型，用手机接收 Mac 的镜像、窗口共享或扩展桌面。ArkTS/ArkUI + C/C++ 协议核心 + 系统视频解码/OHAudio。
+
+## 功能与边界
+
+- 多接口 mDNS、原生 AirPlay 视频和 AAC-ELD 音频接收；Mac 不需要配套控制程序。
+- 等比显示/居中裁剪、手动与自动横竖屏、本机声音开关。
+- 原生 `updateDisplayInfo` 主动请求当前会话调整分辨率；分别显示目标、已请求和实际解码尺寸。
+- 会话资源管理、前台投屏窗口保持亮屏、诊断页与用户选择位置的脱敏 JSON 导出。
+
+已在 Mate80 Pro / HarmonyOS 7 与 macOS 26.6.2 上分项验证，实际达到过 1080p、1440p、4K 码流；不保证所有设备或 4K60。五分钟后台观察中持续接收，系统任务曾暂停并在回前台恢复。历史事件 TCP 重置触发源仍未知，手动锁屏连续接收未验证。详见[验证范围](docs/STATUS.md)。
+
+智慧屏、iOS/iPadOS、其他系统、HEVC、IPv6 与加密事件通道仍需验证。当前不包含 Miracast、跨网、反控或多设备同屏。
+
+## 目录
+
+| 路径 | 内容 |
+| --- | --- |
+| `entry/src/main/ets` | 页面、生命周期、诊断 |
+| `entry/src/main/cpp` | 协议、视频、音频、系统桥接及第三方源码 |
+| `entry/src/mock` | DevEco 预览替身，不验证真实协议 |
+| `tools` | 依赖准备与离线回归 |
+| `third_party/sources.json` | 外部依赖版本、URL、SHA-256 |
+| `licenses` | 第三方许可原件 |
+| `build-profile.example.json5` | 不含签名的构建模板 |
+
+## 构建（macOS）
+
+需要 DevEco Studio/HarmonyOS Native SDK、Python 3.9+、Perl、make 与 Xcode Command Line Tools。主机 TypeScript 回归使用 Node.js 24。
+
+首次克隆后：
+
+```sh
+cp -n build-profile.example.json5 build-profile.json5
+export DEVECO_SDK_HOME="/Applications/DevEco-Studio.app/Contents/sdk"
+python3 tools/prepare_deps.py
+"/Applications/DevEco-Studio.app/Contents/tools/ohpm/bin/ohpm" install --all
+```
+
+依赖脚本校验锁定源码的 SHA-256，拒绝越界/链接归档成员，将 OpenSSL 3.4.4 和 FDK-AAC 2.0.3 准备到忽略的 `.deps/`。支持 `--sdk-root` 与 `--jobs`，不修改系统 SDK 或全局包管理器。
+
+用 DevEco Studio 打开项目、同步并构建。命令行构建需先设置 DevEco 支持的本机 `JAVA_HOME`，再执行：
+
+```sh
+"/Applications/DevEco-Studio.app/Contents/tools/node/bin/node" "/Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw.js" --mode module -p product=default -p module=entry@default assembleHap --no-daemon
+```
+
+模板默认生成无签名包。真机安装前在 DevEco 本机配置开发者账号签名及设备授权。`build-profile.json5` 和 `local.properties` 不进入 Git；不要覆盖已有本机签名配置。
+
+## 离线回归
+
+```sh
+python3 tools/run_checks.py
+```
+
+统一入口覆盖生命周期/SDK 适配、诊断脱敏、音量协议、原生事件 TCP、显示快照和解码 PIC/crop，不连接手机或实际投屏会话。SDK 替身不能代替实际后台授权、硬件解码、文件保存或听感验证。
+
+`verify_airplay_volume.py` 非 selftest 模式会创建新 RAOP 连接并可能抢占发送端；只在所有发送端断开后明确使用 `--allow-session-takeover`。
+
+## 本地资料
+
+Git 不包含签名材料、凭据、HAP、构建产物和 `validation/` 的原始日志/截图。已有本机记录保留原处；仓库提供不含个人设备信息的状态摘要。诊断导出虽按已知字段/日志规则脱敏，分享前仍应检查。
+
+## Licensing
+
+项目按 GPLv3 组织，第三方文件保留各自原始许可。顶层[LICENSE](LICENSE)不改变第三方许可，详见[第三方说明](THIRD_PARTY_NOTICES.md)。
+
+FDK-AAC 使用独立 Fraunhofer 许可，不授予 AAC 专利许可。与 GPLv3 组合发行的兼容性及专利授权仍需解决。当前不提供公开二进制或 AppGallery 合规承诺。
+
+后续工作见[功能清单](BACKLOG.md)。

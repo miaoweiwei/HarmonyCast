@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "AirPlay receiver"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "AirPlay receiver main ability"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "HarmonyCast"
+    },
+    {
+      "name": "reason_keep_running",
+      "value": "Keep receiving the AirPlay stream in background"
+    }
+  ]
+}

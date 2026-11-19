@@ -1,0 +1,68 @@
+import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { receiverRuntime } from '../services/ReceiverRuntime';
+import libentry from 'libentry.so';
+import { window } from '@kit.ArkUI';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
+
+const DOMAIN: number = 0x0001;
+const TAG: string = 'HarmonyCast';
+
+export default class EntryAbility extends UIAbility {
+  onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    hilog.info(DOMAIN, TAG, 'EntryAbility onCreate');
+  }
+
+  onDestroy(): void {
+    receiverRuntime.destroy();
+    libentry.stop();
+    hilog.info(DOMAIN, TAG, 'EntryAbility onDestroy');
+  }
+
+  onWindowStageCreate(windowStage: window.WindowStage): void {
+    hilog.info(DOMAIN, TAG, 'onWindowStageCreate');
+    try {
+      const mainWindow: window.Window = windowStage.getMainWindowSync();
+      receiverRuntime.attach(this.context, mainWindow);
+      mainWindow.setWindowLayoutFullScreen(true).catch((err: BusinessError) => {
+        hilog.warn(DOMAIN, TAG, 'fullscreen: %{public}s', err.message);
+      });
+      if (deviceInfo.deviceType === 'phone' || deviceInfo.deviceType === 'tablet') {
+        mainWindow.setPreferredOrientation(window.Orientation.AUTO_ROTATION_RESTRICTED)
+          .catch((err: BusinessError) => {
+            hilog.warn(DOMAIN, TAG, 'orientation: %{public}s', err.message);
+          });
+      }
+    } catch (e) {
+      const err = e as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'window configuration: %{public}s', err.message);
+    }
+    windowStage.loadContent('pages/Index', (err) => {
+      if (err.code) {
+        hilog.error(DOMAIN, TAG, 'loadContent failed: %{public}s', JSON.stringify(err));
+        return;
+      }
+      hilog.info(DOMAIN, TAG, 'loadContent succeeded');
+    });
+
+  }
+
+  onWindowStageDestroy(): void {
+    hilog.info(DOMAIN, TAG, 'onWindowStageDestroy');
+  }
+
+  onForeground(): void {
+    receiverRuntime.foreground(true);
+    hilog.info(DOMAIN, TAG, 'onForeground');
+  }
+
+  onBackground(): void {
+    receiverRuntime.foreground(false);
+    hilog.info(DOMAIN, TAG, 'onBackground');
+  }
+
+  onConfigurationUpdate(newConfig: object): void {
+    hilog.info(DOMAIN, TAG, 'onConfigurationUpdate');
+  }
+}

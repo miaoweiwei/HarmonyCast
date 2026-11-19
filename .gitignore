@@ -1,0 +1,48 @@
+# Local signing, credentials and machine configuration
+/build-profile.json5
+/local.properties
+/.sign/
+/signing/
+/.idea/
+/.clangd
+*.p12
+*.pfx
+*.p7b
+*.cer
+*.crt
+*.jks
+*.keystore
+*.key
+*.pem
+.env
+.env.*
+!.env.example
+
+# Dependencies and generated files
+/.deps/
+**/node_modules/
+**/oh_modules/
+**/build/
+**/.cxx/
+**/.hvigor/
+**/.preview/
+**/.screen-preview/
+**/.test/
+/.appanalyzer/
+**/__pycache__/
+*.pyc
+*.hap
+*.hsp
+*.app
+*.a
+*.o
+*.so
+.DS_Store
+
+# Raw local validation, screenshots and scratch fragments
+/validation/
+/entry/src/main/cpp/_*.txt
+
+# Existing local tooling files
+/.clang-format
+/.clang-tidy
