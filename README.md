@@ -24,6 +24,9 @@ HarmonyOS 原生 AirPlay 接收器原型，用手机接收 Mac 的镜像、窗�
 | `third_party/sources.json` | 外部依赖版本、URL、SHA-256 |
 | `licenses` | 第三方许可原件 |
 | `build-profile.example.json5` | 不含签名的构建模板 |
+| `tools/device` | 需要连真机的手工脚本，默认不自动挑选设备 |
+| `HANDOFF.md` | 换机器/换 agent 的接手步骤与已知坑 |
+| `docs/EVIDENCE.md` | 已做测试、结论与未解决问题索引 |
 
 ## 构建（macOS）
 
@@ -61,6 +64,10 @@ python3 tools/run_checks.py
 ## 本地资料
 
 Git 不包含签名材料、凭据、HAP、构建产物和 `validation/` 的原始日志/截图。已有本机记录保留原处；仓库提供不含个人设备信息的状态摘要。诊断导出虽按已知字段/日志规则脱敏，分享前仍应检查。
+
+## 换机器接手
+
+构建、回归、真机脚本与已知坑见[交接指南](HANDOFF.md)；测试结论与未解决问题见[证据索引](docs/EVIDENCE.md)。
 
 ## Licensing
 

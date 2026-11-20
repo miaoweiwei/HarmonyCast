@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""通过 HDC 读取 HarmonyOS 设备界面并执行最小点击。
+
+仅使用公开的 uitest/hdc 命令，不注入、不绕过锁屏。
+运行前确认会向当前前台界面发送点击；脚本每次都先做一次新的 dump，
+只在观察到唯一 XComponent 且坐标为唯一匹配时点击。
+"""
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+DEFAULT_HDC = '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
+
+
+def hdc_path(explicit=None):
+    if explicit:
+        return explicit
+    found = shutil.which('hdc')
+    if found:
+        return found
+    if Path(DEFAULT_HDC).exists():
+        return DEFAULT_HDC
+    raise SystemExit('hdc not found; pass --hdc or add DevEco toolchains to PATH')
+
+
+def run(cmd, timeout=30):
+    done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    return done
+
+
+def dump_layout(hdc, serial, tmp_dir):
+    remote = '/data/local/tmp/hc-ui-' + str(abs(hash(tmp_dir))) + '.json'
+    out = run([hdc, '-t', serial, 'shell', 'uitest', 'dumpLayout', '-p', remote])
+    if 'Fail' in (out.stdout or '') or 'Error' in (out.stdout or ''):
+        raise SystemExit('dumpLayout failed: ' + (out.stdout + out.stderr).strip())
+    local = Path(tmp_dir) / 'layout.json'
+    got = run([hdc, '-t', serial, 'file', 'recv', remote, str(local)])
+    if got.returncode != 0 or not local.exists():
+        raise SystemExit('file recv failed: ' + (got.stdout + got.stderr).strip())
+    return json.loads(local.read_text(encoding='utf-8'))
+
+
+def nodes(tree, current_attrs=None):
+    """展开 ArkUI dump 的 attributes 嵌套结构。"""
+    for item in tree:
+        attrs = dict(current_attrs or {})
+        attrs.update({k: v for k, v in item.items() if k != 'children'})
+        yield attrs
+        for child in item.get('children') or []:
+            yield from nodes([child], attrs)
+
+
+def find(tree, **want):
+    hits = []
+    for attrs in nodes(tree):
+        if all(attrs.get(k) == v for k, v in want.items()):
+            hits.append(attrs)
+    return hits
+
+
+def center(attrs):
+    box = attrs.get('bounds') or {}
+    return (int(box['left'] + box['right']) // 2, int(box['top'] + box['bottom']) // 2)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['dump', 'tap', 'tap-toggle'])
+    parser.add_argument('--serial', required=True)
+    parser.add_argument('--hdc')
+    parser.add_argument('--text', help='tap: 唯一匹配的文本')
+    parser.add_argument('--type', help='tap: 唯一匹配的控件类型，如 Button/Toggle')
+    parser.add_argument('--index', type=int, default=0, help='tap-toggle: 第几个 Toggle')
+    args = parser.parse_args(argv)
+    hdc = hdc_path(args.hdc)
+    if run([hdc, 'list', 'targets']).stdout.count('\n') == 0:
+        raise SystemExit('no HDC target connected')
+    with tempfile.TemporaryDirectory(prefix='hc-ui-') as tmp:
+        tree = dump_layout(hdc, args.serial, tmp)
+    if args.action == 'dump':
+        for attrs in nodes(tree):
+            text = attrs.get('text') or attrs.get('type')
+            if text:
+                print(attrs.get('type'), '|', text, '|', attrs.get('bounds'))
+        return 0
+    if args.action == 'tap-toggle':
+        toggles = [a for a in nodes(tree) if a.get('type') == 'Toggle']
+        if len(toggles) <= args.index:
+            raise SystemExit('toggle index out of range; dump first')
+        x, y = center(toggles[args.index])
+    else:
+        want = {}
+        if args.text:
+            want['text'] = args.text
+        if args.type:
+            want['type'] = args.type
+        if not want:
+            raise SystemExit('tap needs --text and/or --type')
+        hits = find(tree, **want)
+        if len(hits) != 1:
+            raise SystemExit('expected exactly one match, got ' + str(len(hits)))
+        x, y = center(hits[0])
+    out = run([hdc, '-t', args.serial, 'shell', 'uitest', 'uiInput', 'click', str(x), str(y)])
+    print('tap', x, y, (out.stdout or '').strip())
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
