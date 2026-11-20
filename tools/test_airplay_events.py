@@ -14,8 +14,10 @@ fields = ['ready', 'busy', 'status', 'request_width', 'request_height', 'ack_wid
 original = dict(uuid='e0ff8a27-6738-3d56-8a16-cc53aacee925', width=1920, height=1080, widthPixels=1920, heightPixels=1080, widthPhysical=0, heightPhysical=0, features=14, maxFPS=60, refreshRate=1/60, rotation=False)
 
 class Receiver:
-    def __init__(self, executable, descriptor, setup_first=False):
-        self.process = subprocess.Popen([str(executable), str(descriptor)] + (['setup-first'] if setup_first else []), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    def __init__(self, executable, descriptor, setup_first=False, fps=60):
+        self.original = plistlib.loads(descriptor.read_bytes())['displays'][0]
+        self.fps = fps
+        self.process = subprocess.Popen([str(executable), str(descriptor), 'setup-first' if setup_first else 'info-first', str(fps)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         line = self.process.stdout.readline()
         assert line.startswith('PORT '), line
         self.peer = socket.create_connection(('127.0.0.1', int(line.split()[1])), timeout=3)
@@ -48,7 +50,7 @@ class Receiver:
             time.sleep(0.02)
         raise AssertionError(state)
 
-    def request(self, width, height):
+    def request(self, width, height, expected_fps=60):
         assert self.command(f'UPDATE {width} {height}') == 'QUEUE 0'
         data = b''
         while b'\r\n\r\n' not in data:
@@ -63,7 +65,7 @@ class Receiver:
         while len(body) < length:
             part = self.peer.recv(length-len(body)); assert part
             body += part
-        expected = dict(original, width=width, height=height, widthPixels=width, heightPixels=height)
+        expected = dict(self.original, width=width, height=height, widthPixels=width, heightPixels=height, maxFPS=expected_fps, refreshRate=1/expected_fps)
         assert plistlib.loads(body) == dict(type='updateDisplayInfo', displays=[expected])
         return int(headers[b'cseq'])
 
@@ -177,4 +179,27 @@ with tempfile.TemporaryDirectory(prefix='hc-events-test-') as directory:
         finally:
             receiver.close()
     print('PASS bounded idle-input class, EOF, invalid-reply and timeout reasons survive owner replacement', flush=True)
+    # Begin with an already capped 4K30 descriptor. The uncapped configuration
+    # must still restore the lower-resolution 60 fps capability, in either order.
+    high_descriptor = temporary / '4k30.bplist'
+    high = dict(original, width=3840, height=2160, widthPixels=3840, heightPixels=2160, maxFPS=30, refreshRate=1/30)
+    high_descriptor.write_bytes(plistlib.dumps(dict(type='updateDisplayInfo', displays=[high]), fmt=plistlib.FMT_BINARY))
+    for setup_first in (False, True):
+        receiver = Receiver(executable, high_descriptor, setup_first)
+        try:
+            session = receiver.state()['session']
+            for width, height, fps in [(1920,1080,60), (3840,2160,30), (1080,1920,60), (2560,1440,30), (3840,2160,30), (1920,1080,60)]:
+                seq = receiver.request(width, height, fps)
+                receiver.reply(seq)
+                state = receiver.wait(lambda s: s['completed_id'] == seq)
+                assert state['session'] == session and state['ack_width'] == width and state['status'] == 200
+        finally: receiver.close()
+    receiver = Receiver(executable, high_descriptor, fps=24)
+    try:
+        for width, height in [(3840,2160), (1920,1080)]:
+            seq = receiver.request(width, height, 24)
+            receiver.reply(seq)
+            receiver.wait(lambda s: s['completed_id'] == seq)
+    finally: receiver.close()
+    print('PASS 4K30/1080p60 round trips, portrait pixel budget and lower configured limits, with preserved descriptor/owner', flush=True)
 print('PASS native event framing, descriptor preservation, busy guard, acknowledgements, stale response rejection, owner cleanup and timeout')

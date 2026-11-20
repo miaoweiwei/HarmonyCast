@@ -222,15 +222,17 @@ raop_handler_info(raop_conn_t *conn,
     if (raop->callbacks.get_display_size) {
         raop->callbacks.get_display_size(raop->callbacks.cls, &display_width, &display_height);
     }
-    logger_log(raop->logger, LOGGER_INFO, "display handshake request %ux%u",
-               (unsigned int) display_width, (unsigned int) display_height);
+    unsigned display_fps = hc_display_fps(display_width, display_height, raop->maxFPS);
+    unsigned display_refresh = hc_display_fps(display_width, display_height, raop->refreshRate);
+    logger_log(raop->logger, LOGGER_INFO, "display handshake request %ux%u maxFPS=%u",
+               (unsigned int) display_width, (unsigned int) display_height, display_fps);
     plist_t displays_0_width_node = plist_new_uint(display_width);
     plist_t displays_0_height_node = plist_new_uint(display_height);
     plist_t displays_0_width_pixels_node = plist_new_uint(display_width);
     plist_t displays_0_height_pixels_node = plist_new_uint(display_height);
     plist_t displays_0_rotation_node = plist_new_bool(0); /* set to true in AppleTV gen 3 (which has features bit 8  set */
-    plist_t displays_0_refresh_rate_node = plist_new_real((double) 1.0 / raop->refreshRate);  /* set as real 0.166666  = 60hz in AppleTV gen 3 */
-    plist_t displays_0_max_fps_node = plist_new_uint(raop->maxFPS);
+    plist_t displays_0_refresh_rate_node = plist_new_real(1.0 / display_refresh);
+    plist_t displays_0_max_fps_node = plist_new_uint(display_fps);
     plist_t displays_0_overscanned_node = plist_new_bool(raop->overscanned);
     plist_t displays_0_features = plist_new_uint(14);
 
@@ -256,7 +258,7 @@ raop_handler_info(raop_conn_t *conn,
     char *update_data = NULL;
     uint32_t update_length = 0;
     plist_to_bin(update, &update_data, &update_length);
-    airplay_events_set_display(conn, raop->logger, update_data, update_length);
+    airplay_events_set_display(conn, raop->logger, update_data, update_length, raop->maxFPS, raop->refreshRate);
     free(update_data);
     plist_free(update);
     plist_array_append_item(displays_node, displays_0_node);

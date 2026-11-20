@@ -1,5 +1,6 @@
 #ifndef HC_AIRPLAY_EVENTS_H
 #define HC_AIRPLAY_EVENTS_H
+#include "display_profile.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -17,7 +18,10 @@ typedef struct {
     unsigned close_count, close_session;
     int close_reason, close_errno, close_bytes, close_kind;
 } airplay_event_status_t;
-void airplay_events_set_display(void *owner, void *logger, const char *command, unsigned length);
+/* Retain the uncapped configuration separately from the negotiated descriptor:
+ * an initial 4K30 profile must not permanently cap a later 1080p request. */
+void airplay_events_set_display(void *owner, void *logger, const char *command, unsigned length,
+                                unsigned max_fps, unsigned refresh_rate);
 unsigned short airplay_events_offer(void *owner, const char *peer, void *logger);
 /* 0 queued; -1 invalid size; -2 no usable channel; -3 busy; -4 invalid descriptor. */
 int airplay_events_request(int width, int height);

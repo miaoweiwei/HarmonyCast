@@ -7,13 +7,15 @@
 #include <string>
 extern "C" void logger_log(logger_t *, int, const char *, ...) {}
 int main(int argc, char **argv) {
-    if (argc < 2 || argc > 3) return 2;
+    if (argc < 2 || argc > 4) return 2;
+    const unsigned fps = argc == 4 ? static_cast<unsigned>(std::stoul(argv[3])) : 60;
+    const bool setup_first = argc >= 3 && std::string(argv[2]) == "setup-first";
     std::ifstream input(argv[1], std::ios::binary);
     std::string descriptor((std::istreambuf_iterator<char>(input)), {});
     if (descriptor.empty()) return 3;
     int owner = 0;
     void *logger = reinterpret_cast<void *>(1);
-    if (argc == 2) airplay_events_set_display(&owner, logger, descriptor.data(), descriptor.size());
+    if (!setup_first) airplay_events_set_display(&owner, logger, descriptor.data(), descriptor.size(), fps, fps);
     unsigned short port = airplay_events_offer(&owner, "127.0.0.1", logger);
     if (!port) return 4;
     std::cout << "PORT " << port << std::endl;
@@ -21,12 +23,12 @@ int main(int argc, char **argv) {
     while (std::getline(std::cin, line)) {
         if (line == "QUIT") break;
         if (line == "INFO") {
-            airplay_events_set_display(&owner, logger, descriptor.data(), descriptor.size());
+            airplay_events_set_display(&owner, logger, descriptor.data(), descriptor.size(), fps, fps);
             std::cout << "INFO OK" << std::endl;
         } else if (line == "REOPEN") {
             airplay_events_owner_ended(&owner);
             unsigned short next = airplay_events_offer(&owner, "127.0.0.1", logger);
-            airplay_events_set_display(&owner, logger, descriptor.data(), descriptor.size());
+            airplay_events_set_display(&owner, logger, descriptor.data(), descriptor.size(), fps, fps);
             std::cout << "PORT " << next << std::endl;
         } else if (line == "END") {
             airplay_events_owner_ended(&owner);

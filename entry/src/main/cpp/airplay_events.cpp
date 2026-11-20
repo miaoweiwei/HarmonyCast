@@ -40,6 +40,7 @@ public:
     unsigned generation = 0, serial = 0;
     std::string peer, display, pending;
     bool inflight = false;
+    unsigned configured_fps = 60, configured_refresh = 60;
     airplay_event_status_t state{}, last_close{};
     // Caller holds lock. Keep this evidence across control-owner replacement.
     void note_close(unsigned g, int reason, int error = 0, int bytes = 0, int kind = 0) {
@@ -182,6 +183,8 @@ public:
         plist_dict_set_item(item, "height", plist_new_uint(height));
         plist_dict_set_item(item, "widthPixels", plist_new_uint(width));
         plist_dict_set_item(item, "heightPixels", plist_new_uint(height));
+        plist_dict_set_item(item, "maxFPS", plist_new_uint(hc_display_fps(width, height, configured_fps)));
+        plist_dict_set_item(item, "refreshRate", plist_new_real(1.0 / hc_display_fps(width, height, configured_refresh)));
         char *data = nullptr; uint32_t length = 0;
         plist_to_bin(command, &data, &length); plist_free(command);
         if (!data || !length) { free(data); return -4; }
@@ -285,13 +288,15 @@ public:
 std::mutex global_lock;
 std::unique_ptr<Events> events;
 }
-extern "C" void airplay_events_set_display(void *owner, void *logger, const char *command, unsigned length) {
+extern "C" void airplay_events_set_display(void *owner, void *logger, const char *command, unsigned length,
+                                           unsigned max_fps, unsigned refresh_rate) {
     if (!owner || !logger || !command || !length || length > 16384) return;
     std::lock_guard<std::mutex> guard(global_lock);
     if (!events) events.reset(new Events(logger));
     std::lock_guard<std::mutex> state(events->lock);
     if (events->owner && events->owner != owner) return;
     events->display_owner = owner; events->display.assign(command, length);
+    events->configured_fps = max_fps; events->configured_refresh = refresh_rate;
 }
 extern "C" unsigned short airplay_events_offer(void *owner, const char *peer, void *logger) {
     in_addr address{};

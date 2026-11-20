@@ -552,7 +552,7 @@ struct Index {
         .fontColor("#AAAAAA")
         .width("100%")
 
-      Text("本机屏幕 " + this.deviceSizeText + "。目标也会保存供下次连接使用。支持即时协商的 Mac 会在选择后调整当前画面；发送端仍可能采用不同的实际尺寸。")
+      Text("本机屏幕 " + this.deviceSizeText + "。目标也会保存供下次连接使用。超过1080p像素量的目标最高30fps，其余最高60fps；实际帧率由发送端决定。支持即时协商的 Mac 会在选择后调整当前画面；发送端仍可能采用不同的实际尺寸。")
         .fontSize(11)
         .fontColor("#999999")
         .width("100%")
