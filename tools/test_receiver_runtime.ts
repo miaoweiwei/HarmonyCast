@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 // Load the real SDK adapter with API substitutes; these are not device-grant tests.
-const state = { starts: 0, stops: 0, mediaCreated: 0, mediaDestroyed: 0, missingId: false,
+const state = { starts: 0, stops: 0, mediaCreated: 0, mediaDestroyed: 0, missingId: false, failStop: false, failQuery: false, failKeepOff: false, failRead: false, failMedia: false,
   tasks: [] as { abilityName: string; continuousTaskId: number; suspendState: boolean }[] };
 class Request {
   backgroundTaskModes: number[] = [];
@@ -27,15 +27,25 @@ const backgroundTaskManager = {
     state.tasks = [{ abilityName: 'EntryAbility', continuousTaskId: 731, suspendState: false }];
     return state.missingId ? {} : { continuousTaskId: 731 };
   },
-  async stopBackgroundRunning() { state.stops++; state.tasks = []; },
-  async getAllContinuousTasks() { return state.tasks; }
+  async stopBackgroundRunning() {
+    state.stops++;
+    if (state.failStop) throw Object.assign(new Error('stop rejected'), { code: 9800003 });
+    state.tasks = [];
+  },
+  async getAllContinuousTasks() {
+    if (state.failQuery) throw new Error('query unavailable');
+    return state.tasks;
+  }
 };
 const avSession = {
   PlaybackState: { PLAYBACK_STATE_PLAY: 2 },
   async createAVSession(_context: object, name: string, type: string) {
     assert.equal(type, 'video'); assert.equal(name, 'HarmonyCast'); state.mediaCreated++;
     return { async setAVMetadata() {}, async setAVPlaybackState() {}, async activate() {},
-      async destroy() { state.mediaDestroyed++; } };
+      async destroy() {
+        if (state.failMedia) throw new Error('media destroy rejected');
+        state.mediaDestroyed++;
+      } };
   }
 };
 const wantAgent = { OperationType: { START_ABILITY: 1 }, WantAgentFlags: { UPDATE_PRESENT_FLAG: 1 },
@@ -64,11 +74,17 @@ registerHooks({
 const { ReceiverRuntime } = await import('../entry/src/main/ets/services/ReceiverRuntime.ets');
 function fixture(originalKeep = false) {
   state.starts = state.stops = state.mediaCreated = state.mediaDestroyed = 0;
-  state.missingId = false; state.tasks = [];
+  state.missingId = state.failStop = state.failQuery = state.failKeepOff = state.failRead = state.failMedia = false;
+  state.tasks = [];
   let keep = originalKeep;
   const runtime = new ReceiverRuntime();
-  runtime.attach({}, { getWindowProperties() { return { isKeepScreenOn: keep }; },
-    async setWindowKeepScreenOn(value: boolean) { keep = value; } });
+  runtime.attach({}, { getWindowProperties() {
+    if (state.failRead) throw new Error('window read unavailable');
+    return { isKeepScreenOn: keep };
+  }, async setWindowKeepScreenOn(value: boolean) {
+    if (!value && state.failKeepOff) throw new Error('window restore rejected');
+    keep = value;
+  } });
   return { runtime, getKeep: () => keep };
 }
 
@@ -95,4 +111,71 @@ test('foreground reconciliation notices a silently removed system task without a
   assert.equal(r.lifecycle.state.taskState, 'cancelled'); assert.equal(r.lifecycle.state.taskId, -1);
   assert.equal(state.starts, 1);
   r.lifecycle.setActive(false); await r.lifecycle.settled();
+});
+
+test('stop rejection retains ownership until explicit cleanup retry succeeds', async () => {
+  const { runtime: r, getKeep } = fixture();
+  r.lifecycle.setActive(true); await r.lifecycle.settled();
+  state.failStop = true; r.lifecycle.setActive(false); await r.lifecycle.settled();
+  assert.equal(state.tasks.length, 1); assert.equal(r.lifecycle.state.taskId, 731);
+  assert.equal(r.lifecycle.state.taskState, 'release_failed'); assert.equal(getKeep(), false);
+  assert.equal(state.mediaDestroyed, 0); assert.equal(state.starts, 1);
+  state.failStop = false; r.lifecycle.retry(); await r.lifecycle.settled();
+  assert.equal(state.tasks.length, 0); assert.equal(r.lifecycle.state.taskId, -1);
+  assert.equal(r.lifecycle.state.taskState, 'idle'); assert.equal(state.mediaDestroyed, 1);
+});
+
+test('an unconfirmed stop cannot be overwritten by a new start', async () => {
+  const { runtime: r } = fixture();
+  r.lifecycle.setActive(true); await r.lifecycle.settled();
+  state.failStop = state.failQuery = true;
+  r.lifecycle.setActive(false); await r.lifecycle.settled();
+  r.lifecycle.setActive(true); await r.lifecycle.settled();
+  assert.equal(state.starts, 1); assert.equal(r.lifecycle.state.taskId, 731);
+  assert.equal(r.lifecycle.state.taskState, 'release_failed');
+  state.failStop = state.failQuery = false; r.lifecycle.retry(); await r.lifecycle.settled();
+  assert.equal(state.starts, 2); assert.equal(state.mediaDestroyed, 1);
+  r.lifecycle.setActive(false); await r.lifecycle.settled();
+});
+
+test('stop rejection is harmless only when the system confirms the task absent', async () => {
+  const { runtime: r } = fixture(); r.lifecycle.setActive(true); await r.lifecycle.settled();
+  state.tasks = []; state.failStop = true;
+  r.lifecycle.setActive(false); await r.lifecycle.settled();
+  assert.equal(r.lifecycle.state.taskState, 'idle'); assert.equal(r.lifecycle.state.taskId, -1);
+  assert.equal(state.mediaDestroyed, 1);
+});
+
+test('failed media destruction retains the media reference for cleanup retry', async () => {
+  const { runtime: r } = fixture(); r.lifecycle.setActive(true); await r.lifecycle.settled();
+  state.failMedia = true; r.lifecycle.setActive(false); await r.lifecycle.settled();
+  assert.equal(r.lifecycle.state.taskState, 'release_failed'); assert.equal(state.mediaDestroyed, 0);
+  state.failMedia = false; r.lifecycle.retry(); await r.lifecycle.settled();
+  assert.equal(r.lifecycle.state.taskState, 'idle'); assert.equal(state.mediaCreated, 1);
+  assert.equal(state.mediaDestroyed, 1);
+});
+
+test('failed window restoration reports the actual still-on value', async () => {
+  const { runtime: r, getKeep } = fixture(); r.lifecycle.setActive(true); await r.lifecycle.settled();
+  state.failKeepOff = true; r.lifecycle.setActive(false); await r.lifecycle.settled();
+  assert.equal(getKeep(), true); assert.equal(r.lifecycle.state.keepScreenOn, true);
+  state.failKeepOff = false; r.lifecycle.retry(); await r.lifecycle.settled();
+  assert.equal(r.lifecycle.state.keepScreenOn, false);
+});
+
+test('unreadable window state is unknown rather than falsely off', async () => {
+  const { runtime: r, getKeep } = fixture(); r.lifecycle.setActive(true); await r.lifecycle.settled();
+  state.failRead = true; r.lifecycle.setActive(false); await r.lifecycle.settled();
+  assert.equal(getKeep(), true); assert.equal(r.lifecycle.state.keepScreenOn, null);
+  state.failRead = false; r.lifecycle.retry(); await r.lifecycle.settled();
+  assert.equal(r.lifecycle.state.keepScreenOn, false);
+});
+
+test('a late active notification cannot hide failed cleanup', async () => {
+  const { runtime: r } = fixture(); r.lifecycle.setActive(true); await r.lifecycle.settled();
+  state.failStop = true; r.lifecycle.setActive(false); await r.lifecycle.settled();
+  r.lifecycle.suspended(731, false, 'late active callback');
+  assert.equal(r.lifecycle.state.taskState, 'release_failed'); assert.equal(r.lifecycle.state.taskId, 731);
+  state.failStop = false; r.lifecycle.retry(); await r.lifecycle.settled();
+  assert.equal(r.lifecycle.state.taskState, 'idle');
 });

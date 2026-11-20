@@ -46,6 +46,12 @@ export interface CastStats {
   nativeSession: number;
   nativeRequestedWidth: number;
   nativeRequestedHeight: number;
+  nativeCloseCount: number;
+  nativeCloseSession: number;
+  nativeCloseReason: number;
+  nativeCloseErrno: number;
+  nativeCloseBytes: number;
+  nativeCloseKind: number;
   requestedWidth: number;
   requestedHeight: number;
   offeredWidth: number;

@@ -3,10 +3,19 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* Stable diagnostic codes; no packet bodies or peer identities are exposed. */
+enum {
+    HC_EVENT_CLOSE_NONE = 0, HC_EVENT_CLOSE_EOF = 1, HC_EVENT_CLOSE_IDLE_INPUT = 2,
+    HC_EVENT_CLOSE_SOCKET = 3, HC_EVENT_CLOSE_OWNER = 4, HC_EVENT_CLOSE_SHUTDOWN = 5,
+    HC_EVENT_CLOSE_TIMEOUT = 6, HC_EVENT_CLOSE_INVALID_REPLY = 7,
+    HC_EVENT_CLOSE_REJECTED_REPLY = 8, HC_EVENT_CLOSE_REQUEST_IO = 9
+};
 typedef struct {
     int ready, busy, status;
     int request_width, request_height, ack_width, ack_height;
     unsigned request_id, completed_id, session;
+    unsigned close_count, close_session;
+    int close_reason, close_errno, close_bytes, close_kind;
 } airplay_event_status_t;
 void airplay_events_set_display(void *owner, void *logger, const char *command, unsigned length);
 unsigned short airplay_events_offer(void *owner, const char *peer, void *logger);

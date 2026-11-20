@@ -96,6 +96,7 @@ test('suspend/resume/cancel track the actual owner; an old cancellation cannot e
 const stats = (videoFrames: number, decodedFrames: number, connections = 1, session = 1) => ({
   nativeReady: true, nativeBusy: false, nativeStatus: 200, nativeRequestId: 1, nativeCompletedId: 1,
   nativeSession: session, nativeRequestedWidth: 1920, nativeRequestedHeight: 1080,
+  nativeCloseCount: 0, nativeCloseSession: 0, nativeCloseReason: 0, nativeCloseErrno: 0, nativeCloseBytes: 0, nativeCloseKind: 0,
   requestedWidth: 1920, requestedHeight: 1080, offeredWidth: 1920, offeredHeight: 1080,
   connections, videoFrames, audioFrames: 0, decodedFrames, width: 1920, height: 1080, codec: 0
 });
@@ -131,6 +132,70 @@ test('diagnostic events and lifecycle details redact identities, addresses and s
   d.sample(Object.assign(stats(120, 118), { deviceName: "private-extra-field" }), 1000);
   const text = d.exportReport(state, 26); assert.equal(text.includes("private-extra-field"), false);
   for (const value of ['Private-Mac', 'deadbeef', 'hello', '192.0.2.10', '02:00:00:00:00:01', '2001:db8::1', 'e0ff8a27-6738-3d56-8a16-cc53aacee925']) assert.equal(text.includes(value), false, value);
-  const report = JSON.parse(text); assert.equal(report.schema, 1); assert.equal(report.latency, '端到端延迟未测量');
+  const report = JSON.parse(text); assert.equal(report.schema, 2); assert.equal(report.latency, '端到端延迟未测量');
   assert.equal(redact('x'.repeat(800)).length, 500);
+});
+
+test('grant-time pause is retained and unrelated notifications cannot overwrite it', async () => {
+  const { resources: r, policy: p } = fixture(); r.defer = true;
+  const entered = new Promise<void>(resolve => { r.entered = resolve; });
+  p.setActive(true); await entered;
+  p.suspended(77, true, 'early pause'); p.suspended(76, false, 'old task');
+  r.release!(77); await p.settled();
+  assert.equal(p.state.taskState, 'suspended'); assert.equal(p.state.detail, 'early pause');
+  p.setActive(false); await p.settled();
+});
+
+test('grant-time resume replaces pause but cannot revive a cancelled task', async () => {
+  for (const cancel of [false, true]) {
+    const { resources: r, policy: p } = fixture(); r.defer = true;
+    const entered = new Promise<void>(resolve => { r.entered = resolve; });
+    p.setActive(true); await entered; p.suspended(77, true, 'pause');
+    if (cancel) p.cancelled(77, 'revoked');
+    p.suspended(77, false, 'resume'); p.cancelled(76, 'old task');
+    r.release!(77); await p.settled();
+    assert.equal(p.state.taskState, cancel ? 'cancelled' : 'active');
+    assert.equal(p.state.taskId, cancel ? -1 : 77);
+    p.setActive(false); await p.settled();
+  }
+});
+
+test('unknown window state and cleanup failure remain explicit in diagnostics', () => {
+  const d = new Diagnostics(); const state = new LifecycleState();
+  state.keepScreenOn = null; state.taskState = 'release_failed'; state.taskId = 77;
+  assert.match(d.describe(state), /窗口保持亮屏：未知/);
+  assert.match(d.describe(state), /释放失败/);
+  const exported = JSON.parse(d.exportReport(state, 26));
+  assert.equal(exported.lifecycle.keepScreenOn, null); assert.equal(exported.lifecycle.taskId, 77);
+});
+
+test('event closure diagnostics retain numeric evidence without packet contents', () => {
+  const d = new Diagnostics();
+  const s = { ...stats(10, 9), nativeCloseCount: 1, nativeCloseSession: 7,
+    nativeCloseReason: 2, nativeCloseErrno: 0, nativeCloseBytes: 16, nativeCloseKind: 3 };
+  d.sample(s, 1000); d.sample({ ...s, nativeSession: 8 }, 3000);
+  assert.equal(d.events.filter(e => e.includes('事件通道结束')).length, 1);
+  const report = JSON.parse(d.exportReport(new LifecycleState(), 26));
+  assert.equal(report.stats.nativeCloseReason, 2); assert.equal(report.stats.nativeCloseBytes, 16);
+  assert.match(report.lastEventClose, /空闲时收到未处理数据/);
+  assert.match(d.describe(new LifecycleState()), /最近事件通道结束/);
+});
+
+test('late cancellation cannot erase failed cleanup of remaining session resources', async () => {
+  const { resources: r, policy: p } = fixture();
+  let rejectStop = true;
+  r.stop = async (id: number): Promise<void> => {
+    if (rejectStop) throw new Error('media cleanup still pending');
+    if (id >= 0) r.stops.push(id);
+  };
+  p.setActive(true); await p.settled();
+  p.setActive(false); await p.settled();
+  assert.equal(p.state.taskState, 'release_failed');
+  p.cancelled(41, 'system task was cancelled');
+  assert.equal(p.state.taskState, 'release_failed');
+  assert.equal(p.state.taskId, 41);
+  assert.match(p.state.detail, /media cleanup/);
+  rejectStop = false; p.retry(); await p.settled();
+  assert.equal(p.state.taskState, 'idle'); assert.equal(p.state.taskId, -1);
+  assert.deepEqual(r.stops, [41]);
 });

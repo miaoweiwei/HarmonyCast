@@ -451,7 +451,7 @@ struct Index {
         Button(this.exporting ? "正在导出" : "导出脱敏诊断")
           .enabled(!this.exporting).onClick(() => this.exportDiagnostics())
           .margin({ right: 8, bottom: 8 })
-        Button("重试后台任务").onClick(() => receiverRuntime.lifecycle.retry())
+        Button("重试会话资源").onClick(() => receiverRuntime.lifecycle.retry())
           .margin({ right: 8, bottom: 8 })
       }
       Text("最近事件（最多80条；不导出设备名称、网络地址或密钥）")

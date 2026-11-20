@@ -22,6 +22,9 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef __OHOS__
+#include <hilog/log.h>
+#endif
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -37,7 +40,17 @@ public:
     unsigned generation = 0, serial = 0;
     std::string peer, display, pending;
     bool inflight = false;
-    airplay_event_status_t state{};
+    airplay_event_status_t state{}, last_close{};
+    // Caller holds lock. Keep this evidence across control-owner replacement.
+    void note_close(unsigned g, int reason, int error = 0, int bytes = 0, int kind = 0) {
+        ++last_close.close_count; last_close.close_session = g;
+        last_close.close_reason = reason; last_close.close_errno = error;
+        last_close.close_bytes = bytes; last_close.close_kind = kind;
+        logger_log(logger, LOGGER_WARNING, "AirPlay event closed session=%u cause=%d errno=%d peek=%d kind=%d", g, reason, error, bytes, kind);
+#ifdef __OHOS__
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x0001, "HarmonyCast", "event channel closed session=%{public}u cause=%{public}d errno=%{public}d peek=%{public}d kind=%{public}d", g, reason, error, bytes, kind);
+#endif
+    }
     explicit Events(void *l) : logger(static_cast<logger_t *>(l)) {}
     ~Events() {
         stop.store(true);
@@ -70,7 +83,8 @@ public:
     }
     // Exactly one request may be outstanding. Replies are bounded and CSeq is
     // checked when present; an invalid channel cannot silently apply a later reply.
-    int exchange(int fd, unsigned g, unsigned seq, const std::string &body) {
+    int exchange(int fd, unsigned g, unsigned seq, const std::string &body, int &cause, int &error) {
+        cause = HC_EVENT_CLOSE_REQUEST_IO; error = 0;
         const std::string packet = "POST /command RTSP/1.0\r\nCSeq: " + std::to_string(seq) +
             "\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: " +
             std::to_string(body.size()) + "\r\n\r\n" + body;
@@ -86,20 +100,23 @@ public:
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
                 pollfd p{fd, POLLOUT, 0}; poll(&p, 1, 100); continue;
             }
+            error = n < 0 ? errno : 0; return -1;
+        }
+        if (sent != packet.size()) {
+            cause = !active(g) ? HC_EVENT_CLOSE_OWNER : HC_EVENT_CLOSE_TIMEOUT;
             return -1;
         }
-        if (sent != packet.size()) return -1;
         std::string reply;
         while (active(g) && Clock::now() < deadline) {
             pollfd p{fd, POLLIN, 0};
             int ready = poll(&p, 1, 100);
             if (ready < 0 && errno == EINTR) continue;
-            if (ready < 0) return -1;
+            if (ready < 0) { error = errno; return -1; }
             if (!ready) continue;
             char buffer[4096];
             ssize_t n = recv(fd, buffer, sizeof(buffer), 0);
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
-            if (n <= 0) return -1;
+            if (n <= 0) { cause = n == 0 ? HC_EVENT_CLOSE_EOF : HC_EVENT_CLOSE_SOCKET; error = n < 0 ? errno : 0; return -1; }
             reply.append(buffer, static_cast<size_t>(n));
             if (reply.size() > 65536) return -4;
             size_t end = reply.find("\r\n\r\n");
@@ -149,6 +166,7 @@ public:
             }
             return code;
         }
+        cause = !active(g) ? HC_EVENT_CLOSE_OWNER : HC_EVENT_CLOSE_TIMEOUT;
         return -1;
     }
     int request(int width, int height) {
@@ -178,13 +196,34 @@ public:
         while (!stop.load()) {
             unsigned g; void *o;
             { std::lock_guard<std::mutex> guard(lock); g = generation; o = owner; }
-            if (g != current || !o) { if (client >= 0) close(client); client = -1; current = g; }
+            if (g != current || !o) {
+                if (client >= 0) {
+                    std::lock_guard<std::mutex> guard(lock);
+                    note_close(current, HC_EVENT_CLOSE_OWNER); close(client);
+                }
+                client = -1; current = g;
+            }
             pollfd fds[2]{{listener, POLLIN, 0}, {client, POLLIN, 0}};
             int count = poll(fds, 2, 100);
             if (count < 0) continue;
             if (client >= 0 && fds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+                // A readable socket is not necessarily EOF. Observe only a bounded
+                // prefix class; unknown data still fails closed, never gets swallowed.
+                char prefix[16];
+                ssize_t n = recv(client, prefix, sizeof(prefix), MSG_PEEK);
+                int error = n < 0 ? errno : 0;
+                if (n < 0 && (error == EAGAIN || error == EWOULDBLOCK || error == EINTR) &&
+                    !(fds[1].revents & (POLLHUP | POLLERR | POLLNVAL))) continue;
+                int kind = 0;
+                if (n > 0) {
+                    kind = 3; // other printable text
+                    for (ssize_t i = 0; i < n; ++i) if (static_cast<unsigned char>(prefix[i]) < 9 || static_cast<unsigned char>(prefix[i]) > 126) kind = 4;
+                    if (n >= 5 && !memcmp(prefix, "RTSP/", 5)) kind = 1;
+                    if (n >= 5 && !memcmp(prefix, "HTTP/", 5)) kind = 2;
+                }
                 close(client); client = -1;
                 std::lock_guard<std::mutex> guard(lock);
+                note_close(current, n > 0 ? HC_EVENT_CLOSE_IDLE_INPUT : (n == 0 ? HC_EVENT_CLOSE_EOF : HC_EVENT_CLOSE_SOCKET), error, n > 0 ? static_cast<int>(n) : 0, kind);
                 if (generation == current) {
                     state.ready = 0; state.status = -2;
                     if (!pending.empty()) state.completed_id = state.request_id;
@@ -200,7 +239,7 @@ public:
                     // A control session may change while poll() is waiting.
                     // Admit against fresh ownership, never its earlier snapshot.
                     if (generation != current) {
-                        if (client >= 0) close(client);
+                        if (client >= 0) { note_close(current, HC_EVENT_CLOSE_OWNER); close(client); }
                         client = -1; current = generation;
                     }
                     if (!owner || peer != ip || client >= 0) close(fd);
@@ -223,7 +262,8 @@ public:
                 }
             }
             if (work.empty()) continue;
-            int result = exchange(client, current, id, work);
+            int cause = 0, error = 0;
+            int result = exchange(client, current, id, work, cause, error);
             {
                 std::lock_guard<std::mutex> guard(lock);
                 if (generation == current) {
@@ -231,11 +271,15 @@ public:
                     if (result == 200) { state.ack_width = width; state.ack_height = height; }
                     if (result < 0) state.ready = 0;
                 }
+                if (result < 0) note_close(current, result == -4 ? HC_EVENT_CLOSE_INVALID_REPLY : (result == -6 ? HC_EVENT_CLOSE_REJECTED_REPLY : cause), error);
             }
             logger_log(logger, LOGGER_INFO, "AirPlay display reply session=%u request=%u status=%d size=%dx%d", current, id, result, width, height);
             if (result < 0) { close(client); client = -1; }
         }
-        if (client >= 0) close(client);
+        if (client >= 0) {
+            std::lock_guard<std::mutex> guard(lock);
+            note_close(current, HC_EVENT_CLOSE_SHUTDOWN); close(client);
+        }
     }
 };
 std::mutex global_lock;
@@ -280,6 +324,12 @@ extern "C" void airplay_events_get_status(airplay_event_status_t *out) {
     if (!events) return;
     std::lock_guard<std::mutex> state(events->lock);
     *out = events->state;
+    out->close_count = events->last_close.close_count;
+    out->close_session = events->last_close.close_session;
+    out->close_reason = events->last_close.close_reason;
+    out->close_errno = events->last_close.close_errno;
+    out->close_bytes = events->last_close.close_bytes;
+    out->close_kind = events->last_close.close_kind;
     out->ready = out->ready && events->owner && events->display_owner == events->owner && !events->display.empty();
     out->busy = events->inflight || !events->pending.empty();
 }

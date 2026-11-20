@@ -35,7 +35,8 @@ int main(int argc, char **argv) {
             airplay_event_status_t s{}; airplay_events_get_status(&s);
             std::cout << "STATE " << s.ready << ' ' << s.busy << ' ' << s.status << ' '
                 << s.request_width << ' ' << s.request_height << ' ' << s.ack_width << ' '
-                << s.ack_height << ' ' << s.request_id << ' ' << s.completed_id << ' ' << s.session << std::endl;
+                << s.ack_height << ' ' << s.request_id << ' ' << s.completed_id << ' ' << s.session << ' ' << s.close_count << ' ' << s.close_session << ' '
+                << s.close_reason << ' ' << s.close_errno << ' ' << s.close_bytes << ' ' << s.close_kind << std::endl;
         } else {
             std::istringstream args(line); std::string command; int width = 0, height = 0;
             args >> command >> width >> height;

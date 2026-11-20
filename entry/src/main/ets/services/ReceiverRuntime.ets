@@ -65,6 +65,7 @@ export class ReceiverRuntime implements SessionResources {
   async start(): Promise<number> {
     const context = this.context;
     if (context === null) throw new Error('窗口上下文尚未就绪');
+    if (this.taskGranted || this.media !== null) await this.stop(-1);
     try {
       // This represents the real incoming video, not silent audio or a synthetic player.
       if (this.media === null) {
@@ -105,19 +106,32 @@ export class ReceiverRuntime implements SessionResources {
   }
 
   async stop(id: number): Promise<void> {
-    if (this.context !== null && (id >= 0 || this.taskGranted)) {
+    if (id >= 0 || this.taskGranted) {
+      const context = this.context;
+      if (context === null) throw new Error('清理后台任务所需上下文不可用');
       try {
-        if (id >= 0 && deviceInfo.sdkApiVersion >= 15) await backgroundTaskManager.stopBackgroundRunning(this.context, id);
-        else await backgroundTaskManager.stopBackgroundRunning(this.context);
-      } catch (e) { this.logError('释放后台任务', e as BusinessError); }
+        if (id >= 0 && deviceInfo.sdkApiVersion >= 15) await backgroundTaskManager.stopBackgroundRunning(context, id);
+        else await backgroundTaskManager.stopBackgroundRunning(context);
+      } catch (e) {
+        this.logError('释放后台任务', e as BusinessError);
+        let absent = false;
+        if (deviceInfo.sdkApiVersion >= 20) {
+          try {
+            const tasks = await backgroundTaskManager.getAllContinuousTasks(context, true);
+            absent = !tasks.some(task => id >= 0 ? task.continuousTaskId === id : task.abilityName === 'EntryAbility');
+          } catch (queryError) { this.logError('核对后台任务释放结果', queryError as BusinessError); }
+        }
+        if (!absent) throw e as Error;
+        diagnostics.event('系统已确认后台任务不存在');
+      }
     }
     this.taskGranted = false;
     await this.releaseMedia();
   }
 
-  async keepScreenOn(enabled: boolean): Promise<boolean> {
+  async keepScreenOn(enabled: boolean): Promise<boolean | null> {
     const win = this.mainWindow;
-    if (win === null) return false;
+    if (win === null) return null;
     try {
       const desired = enabled || this.originalKeep;
       if (win.getWindowProperties().isKeepScreenOn !== desired) {
@@ -125,12 +139,17 @@ export class ReceiverRuntime implements SessionResources {
         diagnostics.event('窗口保持亮屏=' + desired);
       }
       return win.getWindowProperties().isKeepScreenOn;
-    } catch (e) { this.logError('窗口亮屏设置', e as BusinessError); return false; }
+    } catch (e) {
+      this.logError('窗口亮屏设置', e as BusinessError);
+      try { return win.getWindowProperties().isKeepScreenOn; }
+      catch (readError) { this.logError('读取窗口亮屏状态', readError as BusinessError); return null; }
+    }
   }
 
   destroy(): void {
     this.lifecycle.setActive(false);
     this.lifecycle.settled().then(() => {
+      if (this.lifecycle.state.taskState === 'release_failed') return;
       if (this.listening) {
         backgroundTaskManager.off('continuousTaskCancel', this.onCancel);
         backgroundTaskManager.off('continuousTaskSuspend', this.onSuspend);
@@ -144,9 +163,10 @@ export class ReceiverRuntime implements SessionResources {
 
   private async releaseMedia(): Promise<void> {
     const media = this.media;
-    this.media = null;
     if (media !== null) {
-      try { await media.destroy(); } catch (e) { this.logError('释放媒体会话', e as BusinessError); }
+      try { await media.destroy(); }
+      catch (e) { this.logError('释放媒体会话', e as BusinessError); throw e as Error; }
+      this.media = null;
     }
   }
 

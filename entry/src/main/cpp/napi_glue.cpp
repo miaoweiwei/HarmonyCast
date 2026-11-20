@@ -581,8 +581,8 @@ static napi_value n_get_stats(napi_env env, napi_callback_info info) {
     napi_set_named_property(env, obj, "nativeReady", v);
     napi_get_boolean(env, native.busy != 0, &v);
     napi_set_named_property(env, obj, "nativeBusy", v);
-    const char *names[] = {"nativeStatus", "nativeRequestId", "nativeCompletedId", "nativeSession", "nativeRequestedWidth", "nativeRequestedHeight"};
-    const int values[] = {native.status, (int) native.request_id, (int) native.completed_id, (int) native.session, native.request_width, native.request_height};
+    const char *names[] = {"nativeStatus", "nativeRequestId", "nativeCompletedId", "nativeSession", "nativeRequestedWidth", "nativeRequestedHeight", "nativeCloseCount", "nativeCloseSession", "nativeCloseReason", "nativeCloseErrno", "nativeCloseBytes", "nativeCloseKind"};
+    const int values[] = {native.status, (int) native.request_id, (int) native.completed_id, (int) native.session, native.request_width, native.request_height, (int) native.close_count, (int) native.close_session, native.close_reason, native.close_errno, native.close_bytes, native.close_kind};
     for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
         napi_create_int32(env, values[i], &v);
         napi_set_named_property(env, obj, names[i], v);

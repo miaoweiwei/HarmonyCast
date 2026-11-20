@@ -27,6 +27,7 @@ const NativeMock: Record<string, Object> = {
   'getStats': (): CastStats => ({
     nativeReady: false, nativeBusy: false, nativeStatus: 0, nativeRequestId: 0,
     nativeCompletedId: 0, nativeSession: 0, nativeRequestedWidth: 0, nativeRequestedHeight: 0,
+    nativeCloseCount: 0, nativeCloseSession: 0, nativeCloseReason: 0, nativeCloseErrno: 0, nativeCloseBytes: 0, nativeCloseKind: 0,
     connections: 0, videoFrames: 0, audioFrames: 0,
     decodedFrames: 0, width: 0, height: 0, codec: 0,
     requestedWidth: width, requestedHeight: height, offeredWidth: 0, offeredHeight: 0

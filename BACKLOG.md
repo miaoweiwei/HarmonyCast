@@ -1,6 +1,6 @@
 # HarmonyCast 后续功能
 
-更新于 2026-11-19。当前已在 Mate80 Pro / macOS 组合上验证镜像与扩展显示、本机声音开关、等比/裁剪、手动和自动横竖屏、实际码流尺寸显示，以及[原生 AirPlay 主动尺寸协商](docs/STATUS.md)的前台 1080p/1440p/4K 切换。前三项已安装并完成会话管理、五分钟后台/回前台、窗口亮屏、诊断导出和前台原生协商的分项真机验证；历史断开的事件连接重置触发源未知，手动锁屏仍待验证。详见[真机验收与边界](docs/STATUS.md)。其他项目仍为后续计划，不代表所有平台已具备这些能力。
+更新于 2026-11-20。当前已在 Mate80 Pro / macOS 组合上验证镜像与扩展显示、本机声音开关、等比/裁剪、手动和自动横竖屏、实际码流尺寸显示，以及[原生 AirPlay 主动尺寸协商](docs/STATUS.md)的前台 1080p/1440p/4K 切换。前三项已安装并完成会话管理、窗口亮屏、诊断导出和前台原生协商的分项验证。2026-11-20 已修复异常清理/窗口状态/通知竞争并补齐关闭诊断；先前五分钟后台成功，但最新候选再次出现约 31 秒后停止解码及随后断连，后台持续接收仍未解决，手动锁屏仍待验证。详见[真机验收与边界](docs/STATUS.md)。其他项目仍为后续计划，不代表所有平台已具备这些能力。
 
 | 阶段 | 项目 | 范围与验收要求 |
 | --- | --- | --- |
@@ -16,6 +16,6 @@
 | 后续独立设计 | 触控反控 Mac、帧率/码率控制、扫码跨网 | 优先评估原生协议可支持的控制路径；系统输入权限、明确回执与实际效果必须验证。需要时再评估电脑端配套程序，不把这些功能预设成纯接收端或原生 AirPlay 已经可实现。 |
 | 后续独立设计 | 多设备同屏、更多投屏协议 | 多会话、多解码器和音频混合策略单独设计；Miracast/其他协议仍不并入当前 AirPlay 稳定性版本。 |
 
-前三项已完成分项实现与验证，后续继续跟踪历史断开并补锁屏/长期兼容性证据。下一阶段先核查电视安装/API 能力和发行依赖，再推进连接授权；录屏、反控、多协议独立设计。后台完整常驻能力仍不作为交付承诺。
+异常状态管理和有界诊断已补充主机与前台真机验证。下一项稳定性重点是已复现的后台解码/控制保活中断：按时间线定位实际触发源，补锁屏/长期兼容性证据，不能把自动重连作为同会话保活成功。电视安装/API 和发行依赖继续前置核查；连接授权、录屏、反控、多协议独立设计。后台完整常驻能力仍不作为交付承诺。
 
 参考：[AirServer](https://support.airserver.com/support/solutions/articles/43000789665)、[Reflector](https://www.airsquirrels.com/reflector/features/mac-and-windows)、[AirScreen](https://www.airscreenapp.com/)、[乐播](http://h5.lebo.com.cn/news/mobileAboutNewsContent?id=1301)、[Duet](https://www.duetdisplay.com/zh/duet-replace-your-usb-monitor-with-software)、[Deskreen](https://github.com/pavlobu/deskreen)、[Sunshine/Moonlight](https://moonlight-stream.org/)。各平台支持范围不同，不表示 HarmonyOS 已具备这些能力。

@@ -10,7 +10,7 @@ import time
 root = pathlib.Path(__file__).resolve().parents[1]
 cpp = root / 'entry/src/main/cpp'
 plist = cpp / 'libplist'
-fields = ['ready', 'busy', 'status', 'request_width', 'request_height', 'ack_width', 'ack_height', 'request_id', 'completed_id', 'session']
+fields = ['ready', 'busy', 'status', 'request_width', 'request_height', 'ack_width', 'ack_height', 'request_id', 'completed_id', 'session', 'close_count', 'close_session', 'close_reason', 'close_errno', 'close_bytes', 'close_kind']
 original = dict(uuid='e0ff8a27-6738-3d56-8a16-cc53aacee925', width=1920, height=1080, widthPixels=1920, heightPixels=1080, widthPhysical=0, heightPhysical=0, features=14, maxFPS=60, refreshRate=1/60, rotation=False)
 
 class Receiver:
@@ -111,6 +111,7 @@ with tempfile.TemporaryDirectory(prefix='hc-events-test-') as directory:
                 third = receiver.request(1280, 720)
                 receiver.reply(third + 1)
                 state = receiver.wait(lambda s: s['completed_id'] == third)
+                assert state['close_reason'] == 7
                 assert state['status'] == -4 and not state['ready'] and not state['busy'] and state['ack_width'] == 1920
                 assert receiver.command('UPDATE 1280 720') == 'QUEUE -2'
             else:
@@ -152,7 +153,28 @@ with tempfile.TemporaryDirectory(prefix='hc-events-test-') as directory:
     try:
         sequence = receiver.request(1280, 720)
         state = receiver.wait(lambda s: s['completed_id'] == sequence)
+        assert state['close_reason'] == 6
         assert state['status'] == -1 and not state['ready'] and not state['busy'] and state['ack_width'] == 0
         print('PASS reply timeout without automatic retry', flush=True)
     finally: receiver.close()
+    for packet, reason, kind in [(b'OPTIONS * RTSP/1.0\r\nCSeq: 700\r\nContent-Length: 0\r\n\r\n', 2, 3), (b'RTSP/1.0 200 OK\r\n', 2, 1), (bytes([0, 255, 1, 2]), 2, 4), (b'', 1, 0)]:
+        receiver = Receiver(executable, descriptor)
+        try:
+            owner = receiver.state()['session']
+            if packet:
+                receiver.peer.sendall(packet)
+            else:
+                receiver.peer.shutdown(socket.SHUT_WR)
+            state = receiver.wait(lambda s: s['close_count'] > 0)
+            assert state['close_reason'] == reason and state['close_kind'] == kind, state
+            assert state['close_session'] == owner and state['ready'] == 0
+            assert 0 <= state['close_bytes'] <= 16
+            port = int(receiver.command('REOPEN').split()[1])
+            receiver.peer.close()
+            receiver.peer = socket.create_connection(('127.0.0.1', port), timeout=3)
+            fresh = receiver.wait(lambda s: s['ready'])
+            assert fresh['close_reason'] == reason and fresh['close_session'] == owner
+        finally:
+            receiver.close()
+    print('PASS bounded idle-input class, EOF, invalid-reply and timeout reasons survive owner replacement', flush=True)
 print('PASS native event framing, descriptor preservation, busy guard, acknowledgements, stale response rejection, owner cleanup and timeout')
