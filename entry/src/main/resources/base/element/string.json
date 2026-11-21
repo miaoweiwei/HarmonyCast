@@ -1,5 +1,6 @@
 {
   "string": [
+    { "name": "reason_airplay_name", "value": "Use the system device name for the AirPlay receiver on your local network." },
     {
       "name": "module_desc",
       "value": "AirPlay receiver"
@@ -10,7 +11,7 @@
     },
     {
       "name": "EntryAbility_label",
-      "value": "HarmonyCast"
+      "value": "FlowCast"
     },
     {
       "name": "reason_keep_running",

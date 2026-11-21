@@ -3,36 +3,23 @@
  * GPLv3: the AirPlay protocol core is UxPlay (https://github.com/FDH2/UxPlay).
  */
 
+import { common } from "@kit.AbilityKit";
 import { BusinessError, deviceInfo } from "@kit.BasicServicesKit";
+import { cryptoFramework } from "@kit.CryptoArchitectureKit";
 import { hilog } from "@kit.PerformanceAnalysisKit";
 import { display, window } from "@kit.ArkUI";
 import { VideoViewport } from "../components/VideoViewport";
 import { preferences } from "@kit.ArkData";
 import libentry from "libentry.so";
 import { picker, fileIo } from "@kit.CoreFileKit";
+import { detectDisplayModes, DisplayMode } from "../services/DisplayModes";
 import { diagnostics } from "../services/Diagnostics";
+import { ReceiverName } from "../services/ReceiverName";
 import { receiverRuntime } from "../services/ReceiverRuntime";
 
 const TAG: string = "HarmonyCast";
 const DOMAIN: number = 0x0001;
 const PREF_NAME: string = "harmonycast_settings";
-
-interface Size {
-  w: number;
-  h: number;
-}
-
-interface ResChoice {
-  label: string;
-  value: string;
-}
-
-const RES_CHOICES: ResChoice[] = [
-  { label: "本机屏幕", value: "auto" },
-  { label: "1080p", value: "1080p" },
-  { label: "1440p", value: "1440p" },
-  { label: "4K", value: "4k" }
-];
 
 @Entry
 @Component
@@ -59,7 +46,10 @@ struct Index {
    * take priority; rotating the window never changes the advertised session. */
   @State surfaceAspect: number = 16 / 9;
   @State audioEnabled: boolean = true;
-  @State resMode: string = "auto";
+  @State resMode: string = "maximum";
+  @State resChoices: DisplayMode[] = [];
+  @State maxFps: number = 30;
+  private supportsHevc: boolean = false;
   @State deviceSizeText: string = "";
   @State requestedWidth: number = 0;
   @State requestedHeight: number = 0;
@@ -72,12 +62,17 @@ struct Index {
   private canRotate: boolean = deviceInfo.deviceType === "phone" || deviceInfo.deviceType === "tablet";
   private timer: number = -1;
   private pref: preferences.Preferences | null = null;
+  @State namePermission: boolean = false;
+  @State requestingName: boolean = false;
+  private receiverName: ReceiverName = new ReceiverName();
+  private requestedName: string = "";
+  private namePending: boolean = false;
+  private receiverMac: string = "";
   private xComponentController: XComponentController = new XComponentController();
 
   aboutToAppear(): void {
     hilog.info(DOMAIN, TAG, "Index aboutToAppear");
     this.registerCallbacks();
-    this.refreshDeviceSize();
   }
 
   onPageShow(): void {
@@ -86,6 +81,7 @@ struct Index {
       this.initialized = true;
       this.initAndStart();
     } else {
+      this.refreshReceiverName();
       this.startStatsTimer();
     }
   }
@@ -107,6 +103,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.receiverName.close();
     if (this.timer >= 0) {
       clearInterval(this.timer);
       this.timer = -1;
@@ -115,7 +112,6 @@ struct Index {
 
   private async initAndStart(): Promise<void> {
     await this.loadPrefs();
-    this.refreshDeviceSize();
     this.startReceiver();
   }
 
@@ -151,22 +147,35 @@ struct Index {
     }
   }
 
-  private refreshDeviceSize(): void {
+  private refreshDisplayModes(): void {
+    let w = 0;
+    let h = 0;
     try {
       const d: display.Display = display.getDefaultDisplaySync();
-      this.deviceSizeText = d.width > 0 && d.height > 0 ? d.width + " x " + d.height : "未知";
+      w = d.width;
+      h = d.height;
     } catch (e) {
-      this.deviceSizeText = "未知";
+      this.pushLog("无法读取本机屏幕尺寸");
     }
+    this.deviceSizeText = w > 0 && h > 0 ? w + " × " + h : "未知";
+    const capabilities = detectDisplayModes(w, h, libentry.supportsVideoMode);
+    this.resChoices = capabilities.choices;
+    this.maxFps = capabilities.maxFps;
+    this.supportsHevc = capabilities.hevc;
+    if (!this.resChoices.some(mode => mode.id === this.resMode)) this.resMode = "maximum";
   }
 
   private async loadPrefs(): Promise<void> {
     try {
       this.pref = await preferences.getPreferences(getContext(this), PREF_NAME);
       this.audioEnabled = await this.pref.get("audioEnabled", true) as boolean;
-      this.resMode = await this.pref.get("resMode", "auto") as string;
-      const initial: Size = this.targetSize();
-      this.surfaceAspect = initial.w / initial.h;
+      this.resMode = await this.pref.get("resMode", "maximum") as string;
+      this.receiverMac = await this.pref.get("receiverMac", "") as string;
+      if (this.receiverMac.length === 0) {
+        this.receiverMac = this.createReceiverMac();
+        await this.pref.put("receiverMac", this.receiverMac);
+        await this.pref.flush();
+      }
     } catch (e) {
       const err = e as BusinessError;
       hilog.warn(DOMAIN, TAG, "loadPrefs failed: " + err.message);
@@ -216,6 +225,7 @@ struct Index {
           this.offeredHeight = 0;
           this.statusText = "等待连接";
           this.uiVisible = true;
+          if (this.namePending) this.refreshReceiverName();
         }
       },
       onClient: (name: string, model: string, deviceId: string) => {
@@ -234,26 +244,45 @@ struct Index {
     });
   }
 
-  /* Requested dimensions for the next /info handshake. The sender chooses the
-   * actual stream; local viewport fitting always uses the incoming dimensions. */
-  private targetSize(): Size {
-    if (this.resMode === "1080p") {
-      return { w: 1920, h: 1080 };
+  private createReceiverMac(): string {
+    const bytes: Uint8Array = cryptoFramework.createRandom().generateRandomSync(6).data;
+    bytes[0] = (bytes[0] & 0xfc) | 0x02;
+    const parts: string[] = [];
+    for (let i: number = 0; i < bytes.length; i++) {
+      parts.push(bytes[i].toString(16).padStart(2, "0"));
     }
-    if (this.resMode === "1440p") {
-      return { w: 2560, h: 1440 };
+    return parts.join(":");
+  }
+
+  private configuredDeviceName(): string {
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.namePermission = this.receiverName.isGranted(ctx);
+    return this.receiverName.read(ctx, this.namePermission, () => this.refreshReceiverName());
+  }
+
+  private refreshReceiverName(): void {
+    const name = this.configuredDeviceName();
+    this.namePending = this.receiverState === "RUNNING" && name !== this.requestedName;
+    if (this.namePending && libentry.getStats().connections === 0) {
+      this.stopReceiver();
+      this.startReceiver();
     }
-    if (this.resMode === "4k") {
-      return { w: 3840, h: 2160 };
-    }
+  }
+
+  private async authorizeReceiverName(): Promise<void> {
+    if (this.requestingName) return;
+    this.requestingName = true;
     try {
-      const d: display.Display = display.getDefaultDisplaySync();
-      if (d.width > 0 && d.height > 0) {
-        return { w: d.width, h: d.height };
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      if (await this.receiverName.request(ctx)) {
+        this.refreshReceiverName();
+      } else {
+        this.getUIContext().getPromptAction().showToast({ message: "可继续使用默认名称。可在应用权限中允许附近设备。" });
       }
-      return { w: 1920, h: 1080 };
-    } catch (e) {
-      return { w: 1920, h: 1080 };
+    } catch (_) {
+      this.getUIContext().getPromptAction().showToast({ message: "暂时无法读取系统设备名，继续使用默认名称。" });
+    } finally {
+      this.requestingName = false;
     }
   }
 
@@ -261,7 +290,13 @@ struct Index {
     hilog.info(0x0001, "HarmonyCast", "startReceiver clicked");
     /* Pin the advertised mode for this session. Viewport changes are local only;
      * XComponent stays mounted and onLoad rebinds if ArkUI replaces its surface. */
-    const advertised: Size = this.targetSize();
+    this.refreshDisplayModes();
+    const advertised = this.resChoices.find(mode => mode.id === this.resMode);
+    if (!advertised) {
+      this.statusText = "未检测到支持的 H.264 解码分辨率";
+      this.pushLog(this.statusText);
+      return;
+    }
     this.requestedWidth = advertised.w;
     this.requestedHeight = advertised.h;
     this.offeredWidth = 0;
@@ -276,15 +311,21 @@ struct Index {
       const err = e as BusinessError;
       this.pushLog("setSurface failed: " + err.message);
     }
-    const size: Size = advertised;
     hilog.info(0x0001, "HarmonyCast", "calling libentry.start");
+    if (this.receiverMac.length === 0) {
+      this.receiverMac = this.createReceiverMac();
+    }
+    this.requestedName = this.configuredDeviceName();
+    this.namePending = false;
     const rc: number = libentry.start({
-      name: "HarmonyCast",
-      width: size.w,
-      height: size.h,
-      refreshRate: 60,
-      maxFps: 60,
-      h265: 1,
+      name: this.requestedName,
+      mac: this.receiverMac,
+      keyfile: getContext(this).filesDir + "/receiver.pem",
+      width: advertised.w,
+      height: advertised.h,
+      refreshRate: this.maxFps,
+      maxFps: this.maxFps,
+      h265: this.supportsHevc ? 1 : 0,
       audioEnabled: this.audioEnabled ? 1 : 0,
       logLevel: 2
     });
@@ -293,7 +334,7 @@ struct Index {
       this.receiverState = "RUNNING";
       this.statusText = "等待连接";
       this.serviceName = libentry.getServiceName();
-      this.pushLog("started " + size.w + "x" + size.h + " audio=" + (this.audioEnabled ? "on" : "off"));
+      this.pushLog("started " + advertised.w + "x" + advertised.h + " audio=" + (this.audioEnabled ? "on" : "off"));
       this.startStatsTimer();
     } else {
       this.statusText = "启动失败, code=" + rc;
@@ -307,6 +348,7 @@ struct Index {
     diagnostics.sample(libentry.getStats(), Date.now());
     diagnostics.lastDisconnect = "用户停止接收";
     this.receiverState = "STOPPED";
+    this.serviceName = "";
     this.statusText = "已停止";
     this.clientName = "";
     this.connCount = 0;
@@ -325,14 +367,13 @@ struct Index {
     if (mode === this.resMode || this.nativeBusy) {
       return;
     }
-    const previous: string = this.resMode;
-    this.resMode = mode;
-    const size: Size = this.targetSize();
+    const size = this.resChoices.find(choice => choice.id === mode);
+    if (!size) return;
     if (!libentry.setDisplaySize(size.w, size.h)) {
-      this.resMode = previous;
       this.pushLog("分辨率保存失败，请重试");
       return;
     }
+    this.resMode = mode;
     this.requestedWidth = size.w;
     this.requestedHeight = size.h;
     this.savePrefs();
@@ -426,7 +467,7 @@ struct Index {
       const context = this.getUIContext().getHostContext();
       if (context === undefined) throw new Error("窗口上下文尚未就绪");
       const view = new picker.DocumentViewPicker(context);
-      const uris = await view.save({ newFileNames: ["HarmonyCast-diagnostics-" + Date.now() + ".json"],
+      const uris = await view.save({ newFileNames: ["FlowCast-diagnostics-" + Date.now() + ".json"],
         fileSuffixChoices: ["JSON|.json"] });
       if (uris.length === 0) { this.pushLog("诊断导出已取消"); return; }
       const file = await fileIo.open(uris[0], fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
@@ -493,15 +534,15 @@ struct Index {
           .margin({ right: 8, bottom: 8 })
           .fontSize(15)
           .fontColor("#EEEEEE")
-        ForEach(RES_CHOICES, (item: ResChoice) => {
+        ForEach(this.resChoices, (item: DisplayMode) => {
           Button(item.label)
             .margin({ right: 8, bottom: 8 })
             .fontSize(12)
             .height(32)
-            .backgroundColor(this.resMode === item.value ? "#2F6FED" : "#33FFFFFF")
-            .onClick(() => this.selectResolution(item.value))
+            .backgroundColor(this.resMode === item.id ? "#2F6FED" : "#33FFFFFF")
+            .onClick(() => this.selectResolution(item.id))
             .enabled(!this.nativeBusy)
-        }, (item: ResChoice) => item.value)
+        }, (item: DisplayMode) => item.id)
       }
       .width("100%")
 
@@ -552,7 +593,7 @@ struct Index {
         .fontColor("#AAAAAA")
         .width("100%")
 
-      Text("本机屏幕 " + this.deviceSizeText + "。目标也会保存供下次连接使用。超过1080p像素量的目标最高30fps，其余最高60fps；实际帧率由发送端决定。支持即时协商的 Mac 会在选择后调整当前画面；发送端仍可能采用不同的实际尺寸。")
+      Text("本机屏幕 " + this.deviceSizeText + "。自动使用最高可接收分辨率。Mac 决定可选缩放档位，较大的输入会缩放到本机屏幕。超过 1080p 像素量最高 30 fps，其余最高 " + this.maxFps + " fps。")
         .fontSize(11)
         .fontColor("#999999")
         .width("100%")
@@ -597,7 +638,7 @@ struct Index {
         Scroll() {
           Column({ space: 12 }) {
             Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
-              Text("HarmonyCast")
+              Text($r("app.string.EntryAbility_label"))
                 .margin({ right: 12, bottom: 4 })
                 .fontSize(28)
                 .fontWeight(FontWeight.Bold)
@@ -641,6 +682,16 @@ struct Index {
               Text("AirPlay 名称: " + this.serviceName)
                 .fontSize(14)
                 .fontColor("#DDDDDD")
+            }
+            if (!this.namePermission && canIUse("SystemCapability.DistributedHardware.DeviceManager")) {
+              Button("使用系统设备名称")
+                .fontSize(14)
+                .backgroundColor("#33FFFFFF")
+                .enabled(!this.requestingName)
+                .onClick(() => this.authorizeReceiverName())
+              Text("允许附近设备权限后，Mac 将显示“关于本机”中的设备名称。")
+                .fontSize(12)
+                .fontColor("#AAAAAA")
             }
             Text("连接数 " + this.connCount + "   帧 " + this.frameCount + "   解码 " + this.decodedCount)
               .fontSize(14)

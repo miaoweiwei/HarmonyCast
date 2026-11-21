@@ -10,9 +10,10 @@ This inventory preserves upstream notices; it does not clear a combined binary f
 | llhttp | UxPlay bundled generated C subset | MIT; original `llhttp/LICENSE-MIT` retained. |
 | libplist | 2.3.0, https://github.com/libimobiledevice/libplist | LGPL-2.1-or-later; headers and `licenses/LGPL-2.1.txt` retained. Local hand-written configuration/direct CMake build; embedded helper notices also apply. |
 | OpenSSL | 3.4.4, https://github.com/openssl/openssl | Apache-2.0; `licenses/OpenSSL-LICENSE.txt`. Cross-built locally, not committed as binaries. |
-| FDK-AAC | 2.0.3, https://github.com/mstorsjo/fdk-aac | Fraunhofer FDK AAC licence; full `licenses/FDK-AAC-NOTICE`. Downloaded locally and decoder subset compiled for AAC-ELD. |
+| FDK-AAC | 2.0.3, https://github.com/mstorsjo/fdk-aac | Fraunhofer FDK AAC licence; full `licenses/FDK-AAC-NOTICE`. Downloaded locally and decoder subset compiled for AAC-ELD and TV AAC-LC. |
+| FFmpeg (Vision 5 only) | [7.1.5 source release](https://ffmpeg.org/releases/ffmpeg-7.1.5.tar.gz) | FFmpeg contributors, LGPL-2.1-or-later. The build statically links the ALAC decoder and required libavutil code. See `licenses/LGPL-2.1.txt` and the checksum and build configuration in `compat/vision5/audio_deps.py`. |
 
-External source URLs and SHA-256 digests are pinned in `third_party/sources.json`. Retain upstream notices and file headers.
+External source URLs and SHA-256 digests are pinned in `third_party/sources.json` and the TV audio build script. Retain upstream notices and file headers.
 
 Local UxPlay changes cover DNS-SD/interfaces, media callbacks, display requests and native events. HarmonyOS window/decoder/audio/NAPI/ArkUI glue is maintained here. Vendored subsets use direct CMake builds where appropriate.
 

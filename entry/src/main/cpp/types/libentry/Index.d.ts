@@ -77,6 +77,8 @@ export interface CastCallbacks {
 
 export const start: (config: CastStartConfig) => number;
 export const stop: () => void;
+/** Hardware decoder support for the requested input dimensions, rate and codec. */
+export const supportsVideoMode: (width: number, height: number, fps: number, hevc: boolean) => boolean;
 export const setAudioEnabled: (enabled: boolean) => boolean;
 /** Update the next display handshake without interrupting existing media. */
 export const setDisplaySize: (width: number, height: number) => boolean;

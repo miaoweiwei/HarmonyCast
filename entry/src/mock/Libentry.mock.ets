@@ -17,6 +17,8 @@ const NativeMock: Record<string, Object> = {
   },
   'stop': (): void => { running = false; },
   'isRunning': (): boolean => running,
+  'supportsVideoMode': (w: number, h: number, fps: number, _hevc: boolean): boolean =>
+    w > 0 && h > 0 && w * h <= 3840 * 2160 && fps <= 60,
   'setAudioEnabled': (_enabled: boolean): boolean => true,
   'setDisplaySize': (w: number, h: number): boolean => { width = w; height = h; return true; },
   'requestDisplayUpdate': (_width: number, _height: number): number => -2,

@@ -1,6 +1,6 @@
 # HarmonyCast
 
-HarmonyOS 原生 AirPlay 接收器原型，用手机接收 Mac 的镜像、窗口共享或扩展桌面。ArkTS/ArkUI + C/C++ 协议核心 + 系统视频解码/OHAudio。
+流光易显（FlowCast）的目标是让安装应用的鸿蒙设备成为 Apple 设备的无线显示器。第一阶段验证 Mac 原生镜像和扩展桌面，以及 iPhone/iPad 原生 AirPlay 屏幕镜像。接收端覆盖鸿蒙手机、平板和智慧屏，兼容性以各设备的真机结果为准。主工程使用 ArkTS/ArkUI、C/C++ 协议核心、系统视频解码和 OHAudio。
 
 ## 功能与边界
 
@@ -11,7 +11,7 @@ HarmonyOS 原生 AirPlay 接收器原型，用手机接收 Mac 的镜像、窗�
 
 已在 Mate80 Pro / HarmonyOS 7 与 macOS 26.6.2 上分项验证，实际达到 1080p、1440p、4K 码流。2026-11-20 将首次握手和原生热切换统一为高分辨率最高 30fps 的兼容配置，最终包首次实际收到 4K，同一控制会话内三轮 1080p→4K 回切均达到真实码流尺寸；不保证 4K60 或任意设备结果。超过 1920×1080 像素量时将声明上限及刷新率限制在 30，较低配置保留；1080p 以内保留最高 60fps 能力，发送端仍可能选择 30Hz。异常清理、窗口状态和通知竞争修复及脱敏关闭诊断保留，25 项相关主机回归及协议检查通过。后台中断已观察到系统明确的 FROZEN_AFTER_ENTER_BG 冻结及视频服务暂停，当前作为该设备的系统后台限制处理，没有新增绕过策略，不承诺后台常驻；手动锁屏未验证。详见[验证范围](docs/STATUS.md)。
 
-智慧屏、iOS/iPadOS、其他系统、HEVC、IPv6 与加密事件通道仍需验证。当前不包含 Miracast、跨网、反控或多设备同屏。
+华为 Vision 5 使用兼容 API 8 的签名调试 HAP。Mac 原生扩展桌面已实测 4K 输入并全屏显示在系统提供的 1080p 窗口。早期版本也已验证 Mac 镜像和 iPhone 13 原生屏幕镜像。各机型的验证进度见[验证范围](docs/STATUS.md)。当前不包含 Miracast、跨网、反控或多设备同屏。
 
 ## 目录
 
@@ -19,6 +19,7 @@ HarmonyOS 原生 AirPlay 接收器原型，用手机接收 Mac 的镜像、窗�
 | --- | --- |
 | `entry/src/main/ets` | 页面、生命周期、诊断 |
 | `entry/src/main/cpp` | 协议、视频、音频、系统桥接及第三方源码 |
+| `compat/vision5` | Vision 5 的 API 8 FA 入口，沿用手机页面布局及公共 AirPlay 核心 |
 | `entry/src/mock` | DevEco 预览替身，不验证真实协议 |
 | `tools` | 依赖准备与离线回归 |
 | `third_party/sources.json` | 外部依赖版本、URL、SHA-256 |
@@ -29,6 +30,8 @@ HarmonyOS 原生 AirPlay 接收器原型，用手机接收 Mac 的镜像、窗�
 | `docs/EVIDENCE.md` | 已做测试、结论与未解决问题索引 |
 
 ## 构建（macOS）
+
+Vision 5 的 API 8 HAP 使用[电视兼容入口](compat/vision5/README.md)构建。
 
 需要 DevEco Studio/HarmonyOS Native SDK、Python 3.9+、Perl、make 与 Xcode Command Line Tools。主机 TypeScript 回归使用 Node.js 24。
 

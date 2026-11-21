@@ -49,14 +49,32 @@ const avSession = {
   }
 };
 const wantAgent = { OperationType: { START_ABILITY: 1 }, WantAgentFlags: { UPDATE_PRESENT_FLAG: 1 },
-  async getWantAgent() { return {}; } };
-Reflect.set(globalThis, '__hcSdk', { backgroundTaskManager, avSession, wantAgent });
+  async getWantAgent(info: { wants: { bundleName: string }[] }) {
+    assert.equal(info.wants[0].bundleName, 'com.example.receiver');
+    return {};
+  } };
+const nameDevice = {
+  label: 'Desk phone', listener: null as null | (() => void), registrations: 0, releases: 0,
+  getLocalDeviceName() { return this.label; },
+  on(event: string, listener: () => void) {
+    assert.equal(event, 'deviceNameChange');
+    this.registrations++;
+    this.listener = listener;
+  },
+  off() { this.listener = null; }
+};
+const distributedDeviceManager = {
+  createDeviceManager() { return nameDevice; },
+  releaseDeviceManager() { nameDevice.releases++; }
+};
+Reflect.set(globalThis, '__hcSdk', { backgroundTaskManager, avSession, wantAgent, distributedDeviceManager });
 const sources: Record<string, string> = {
-  '@kit.AbilityKit': 'export const common={};export const wantAgent=globalThis.__hcSdk.wantAgent;',
+  '@kit.AbilityKit': 'export const common={};export const Permissions={};export const abilityAccessCtrl={};export const wantAgent=globalThis.__hcSdk.wantAgent;',
+  '@kit.DistributedServiceKit': 'export const distributedDeviceManager=globalThis.__hcSdk.distributedDeviceManager;',
   '@kit.BackgroundTasksKit': 'export const backgroundTaskManager=globalThis.__hcSdk.backgroundTaskManager;',
   '@kit.AVSessionKit': 'export const avSession=globalThis.__hcSdk.avSession;',
   '@kit.ArkUI': 'export const window={};',
-  '@kit.BasicServicesKit': 'export const deviceInfo={sdkApiVersion:26};export class BusinessError extends Error{};',
+  '@kit.BasicServicesKit': 'export const settings={general:{DEVICE_NAME:"name"},getValueSync(){return "Public model";}};export const deviceInfo={sdkApiVersion:26};export class BusinessError extends Error{};',
   '@kit.PerformanceAnalysisKit': 'export const hilog={info(){},warn(){}};'
 };
 registerHooks({
@@ -66,19 +84,40 @@ registerHooks({
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
-    if (url.endsWith('/ReceiverRuntime.ets')) return { format: 'module', shortCircuit: true,
+    if (url.endsWith('/ReceiverRuntime.ets') || url.endsWith('/ReceiverName.ets')) return { format: 'module', shortCircuit: true,
       source: stripTypeScriptTypes(readFileSync(fileURLToPath(url), 'utf8')) };
     return nextLoad(url, context);
   }
 });
 const { ReceiverRuntime } = await import('../entry/src/main/ets/services/ReceiverRuntime.ets');
+const { ReceiverName } = await import('../entry/src/main/ets/services/ReceiverName.ets');
+
+test('authorized device names follow renames and revocation restores the public name', () => {
+  const name = new ReceiverName();
+  const ctx = { abilityInfo: { bundleName: 'com.example.receiver' } };
+  let changes = 0;
+  const changed = () => { changes++; };
+  assert.equal(name.read(ctx, false, changed), 'Public model');
+  assert.equal(nameDevice.registrations, 0);
+  assert.equal(name.read(ctx, true, changed), 'Desk phone');
+  nameDevice.label = 'Office display';
+  nameDevice.listener?.();
+  assert.equal(changes, 1);
+  assert.equal(name.read(ctx, true, changed), 'Office display');
+  assert.equal(nameDevice.registrations, 1);
+  assert.equal(name.read(ctx, false, changed), 'Public model');
+  assert.equal(nameDevice.listener, null);
+  name.close();
+  assert.equal(nameDevice.releases, 1);
+});
+
 function fixture(originalKeep = false) {
   state.starts = state.stops = state.mediaCreated = state.mediaDestroyed = 0;
   state.missingId = state.failStop = state.failQuery = state.failKeepOff = state.failRead = state.failMedia = false;
   state.tasks = [];
   let keep = originalKeep;
   const runtime = new ReceiverRuntime();
-  runtime.attach({}, { getWindowProperties() {
+  runtime.attach({ abilityInfo: { bundleName: 'com.example.receiver' } }, { getWindowProperties() {
     if (state.failRead) throw new Error('window read unavailable');
     return { isKeepScreenOn: keep };
   }, async setWindowKeepScreenOn(value: boolean) {

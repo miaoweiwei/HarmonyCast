@@ -133,6 +133,7 @@ test('diagnostic events and lifecycle details redact identities, addresses and s
   const text = d.exportReport(state, 26); assert.equal(text.includes("private-extra-field"), false);
   for (const value of ['Private-Mac', 'deadbeef', 'hello', '192.0.2.10', '02:00:00:00:00:01', '2001:db8::1', 'e0ff8a27-6738-3d56-8a16-cc53aacee925']) assert.equal(text.includes(value), false, value);
   const report = JSON.parse(text); assert.equal(report.schema, 2); assert.equal(report.latency, '端到端延迟未测量');
+  assert.equal(redact("listening on TCP port 7000 as 'Personalized receiver'"), 'AirPlay 服务已启动');
   assert.equal(redact('x'.repeat(800)).length, 500);
 });
 

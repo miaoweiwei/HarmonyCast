@@ -3,6 +3,7 @@ import { LifecycleState } from './SessionLifecycle';
 
 export function redact(message: string): string {
   if (/\b(password|authorization|aeskey|ekey|secret|token|nonce|pin)\b/i.test(message)) return '[敏感字段日志已省略]';
+  if (/^listening on TCP port [0-9]+ as '/.test(message)) return 'AirPlay 服务已启动';
   if (/\bclient\b/i.test(message)) return '发送端事件（设备名称和标识已省略）';
   return message.replace(/(?:[0-9a-f]{2}:){5}[0-9a-f]{2}/gi, '[MAC]')
     .replace(/\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b/g, '[IPv4]')

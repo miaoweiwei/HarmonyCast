@@ -20,6 +20,7 @@
  * GPLv3: derived from UxPlay (https://github.com/FDH2/UxPlay).
  */
 
+#include <atomic>
 #include <dlfcn.h>
 #include <cstdint>
 #include <cstring>
@@ -27,6 +28,7 @@
 #include <string>
 #include <ace/xcomponent/native_interface_xcomponent.h>
 #include <napi/native_api.h>
+#include <multimedia/player_framework/native_avcapability.h>
 #include <hilog/log.h>
 #include <js_native_api.h>
 
@@ -59,6 +61,7 @@ extern "C" {
 #include "cast_server.h"
 }
 
+#include "display_profile.h"
 #include "video_decoder.h"
 #include "airplay_events.h"
 
@@ -249,13 +252,16 @@ static void post_event(EventPayload *p) {
 }
 /* ------------------------------------------ hooks called by the C core */
 
+static std::atomic<unsigned> configured_video_fps{60};
+
 extern "C" void cast_notify_video_info(const cast_video_info_t *info) {
     if (!info) {
         return;
     }
     // Update allocation hints before the new stream arrives. Visible output is
     // still measured by the codec, never inferred from this sender declaration.
-    if (video_decoder_configure(info->width, info->height, 60, info->is_h265) != 0) {
+    const unsigned fps = hc_display_fps(info->width, info->height, configured_video_fps.load());
+    if (video_decoder_configure(info->width, info->height, fps, info->is_h265) != 0) {
         LOGE("video allocation hint configure failed");
     }
     EventPayload *p = new EventPayload();
@@ -457,6 +463,7 @@ static napi_value n_start(napi_env env, napi_callback_info info) {
     cfg.mac = mac[0] ? mac : nullptr;   /* nullptr = host_ohos default device id */
     cfg.keyfile = keyfile[0] ? keyfile : nullptr;
 
+    configured_video_fps.store(cfg.max_fps > 0 ? cfg.max_fps : 60);
     int rc = cast_start(&cfg);
     napi_value out;
     napi_create_int32(env, rc, &out);
@@ -480,6 +487,27 @@ static napi_value n_set_audio_enabled(napi_env env, napi_callback_info info) {
     if (valid) audio_renderer_set_enabled(enabled ? 1 : 0);
     napi_value out;
     napi_get_boolean(env, valid, &out);
+    return out;
+}
+
+static napi_value n_supports_video_mode(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value argv[4];
+    int32_t width, height, fps;
+    bool hevc;
+    bool supported = false;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok && argc == 4 &&
+        napi_get_value_int32(env, argv[0], &width) == napi_ok && width > 0 && width <= 65535 &&
+        napi_get_value_int32(env, argv[1], &height) == napi_ok && height > 0 && height <= 65535 &&
+        napi_get_value_int32(env, argv[2], &fps) == napi_ok && fps > 0 &&
+        napi_get_value_bool(env, argv[3], &hevc) == napi_ok) {
+        // Probe the system-recommended decoder selected by CreateByMime for playback.
+        OH_AVCapability *cap = OH_AVCodec_GetCapability(hevc ? "video/hevc" : "video/avc", false);
+        supported = cap && OH_AVCapability_IsHardware(cap) &&
+            OH_AVCapability_AreVideoSizeAndFrameRateSupported(cap, width, height, fps);
+    }
+    napi_value out;
+    napi_get_boolean(env, supported, &out);
     return out;
 }
 
@@ -695,6 +723,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "isRunning", nullptr, n_is_running, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setAudioEnabled", nullptr, n_set_audio_enabled, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "getStats", nullptr, n_get_stats, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "supportsVideoMode", nullptr, n_supports_video_mode, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setDisplaySize", nullptr, n_set_display_size, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "requestDisplayUpdate", nullptr, n_request_display_update, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "getServiceName", nullptr, n_get_service_name, nullptr, nullptr, nullptr, napi_default, nullptr },

@@ -519,7 +519,7 @@ extern "C" int cast_start(const cast_config_t *config) {
     raop_set_port(raop, raop_port);
     g_state.http_port = (int) raop_port;
 
-    /* DNS-SD: build the TXT records here; ArkTS publishes them via @ohos.net.mdns */
+    /* Publish DNS-SD records with the native responder on both SDK generations. */
     int dnssd_error = 0;
     dnssd_t *dnssd = dnssd_init(g_state.name.c_str(), (int) g_state.name.size(),
                                 (const char *) host_get_mac_address(&mac_len), mac_len,
@@ -561,15 +561,22 @@ extern "C" int cast_start(const cast_config_t *config) {
     dnssd_set_airplay_features(dnssd, 30, 1);  /* RAOP support */
     dnssd_set_airplay_features(dnssd, 42, config->h265 ? 1 : 0);   /* screen multi-codec (HEVC) */
 
-    if (dnssd_register_raop(dnssd, raop_port) != 0) {
-        cast_notify_log(LOGGER_ERR, "could not build the _raop._tcp TXT record");
+    if (dnssd_register_raop(dnssd, raop_port) != 0 ||
+        dnssd_register_airplay(dnssd, raop_port) != 0) {
+        cast_notify_log(LOGGER_ERR, "could not advertise the AirPlay service");
+        dnssd_unregister_raop(dnssd);
+        dnssd_unregister_airplay(dnssd);
+        raop_stop_httpd(raop);
+        raop_destroy(raop);
+        dnssd_destroy(dnssd);
+        return -6;
     }
-    if (dnssd_register_airplay(dnssd, raop_port) != 0) {
-        cast_notify_log(LOGGER_ERR, "could not build the _airplay._tcp TXT record");
-    }
+    const char *service_name = dnssd_get_name(dnssd, nullptr);
+    host_set_name(service_name);
 
     {
         std::lock_guard<std::mutex> guard(g_state.lock);
+        g_state.name = service_name;
         g_state.raop = raop;
         g_state.dnssd = dnssd;
         g_state.running = true;
@@ -603,6 +610,9 @@ extern "C" void cast_stop(void) {
         g_state.open_connections = 0;
         g_state.width = g_state.height = g_state.codec = 0;
         g_state.offered_width = g_state.offered_height = 0;
+    }
+    if (raop) {
+        raop_stop_httpd(raop);
     }
     if (dnssd) {
         dnssd_unregister_raop(dnssd);

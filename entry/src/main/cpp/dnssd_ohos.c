@@ -75,6 +75,7 @@ typedef struct ohos_dnssd_s {
     int raop_registered;
     int airplay_registered;
 
+    char hardware_id[2 * MAX_HWADDR_LEN + 1];
     char host_name[MDNS_NAME_MAX];
     char raop_instance[MDNS_NAME_MAX];
     char airplay_instance[MDNS_NAME_MAX];
@@ -101,7 +102,7 @@ static int iface_usable(const char *name, unsigned int flags, uint32_t addr);
 static int open_socket4(uint32_t iface_addr);
 static int open_socket6(void);
 static int enumerate_ifaces4(ohos_dnssd_t *d);
-static int iface_index_for_fd(ohos_dnssd_t *d, int fd);
+static int iface_index_for_peer(const ohos_dnssd_t *d, int fd, uint32_t peer);
 static void send_packet(int fd, int family, const unsigned char *pkt, int len);
 static void send_packet_to(int fd, int family, const unsigned char *pkt, int len,
                            const struct sockaddr *to, socklen_t tolen);
@@ -127,28 +128,46 @@ static int txt_add(unsigned char *buf, int *len, const char *key, const char *va
     return 0;
 }
 
-static void make_host_name(char *dst, size_t dst_len) {
-    char host[128];
-    host[0] = 0;
-    if (gethostname(host, sizeof(host)) != 0) {
-        host[0] = 0;
+static void set_candidate_names(ohos_dnssd_t *d, unsigned number) {
+    const char *name = d->pub->name;
+    char suffix[16] = "";
+    if (number > 1) {
+        snprintf(suffix, sizeof(suffix), " (%u)", number);
     }
-    host[sizeof(host) - 1] = 0;
-    char *dot = strchr(host, '.');
-    if (dot) {
-        *dot = 0;
-    }
-    for (char *p = host; *p; p++) {
-        if (!isalnum((unsigned char) *p) && *p != '-') {
-            *p = '-';
+
+    /* RAOP adds the device ID to the service label. Keep both labels within the
+     * DNS limit, and move the cut back to a UTF-8 character boundary. */
+    size_t available = 63 - strlen(d->hardware_id) - 1 - strlen(suffix);
+    size_t bytes = strlen(name);
+    if (bytes > available) {
+        bytes = available;
+        while (bytes > 0 && ((unsigned char) name[bytes] & 0xc0) == 0x80) {
+            bytes--;
         }
     }
-    /* HarmonyOS gethostname() is often "localhost"; a real, unique name is required
-     * because we answer A queries and clients connect to this name. */
-    if (host[0] == 0 || strcasecmp(host, "localhost") == 0 || strcasecmp(host, "local") == 0) {
-        snprintf(host, sizeof(host), "HarmonyCast");
+    snprintf(d->airplay_instance, sizeof(d->airplay_instance), "%.*s%s", (int) bytes, name, suffix);
+    snprintf(d->raop_instance, sizeof(d->raop_instance), "%s@%s", d->hardware_id, d->airplay_instance);
+    snprintf(d->airplay_fqdn, sizeof(d->airplay_fqdn), "%s._airplay._tcp.local", d->airplay_instance);
+    snprintf(d->raop_fqdn, sizeof(d->raop_fqdn), "%s._raop._tcp.local", d->raop_instance);
+
+    /* A hostname label uses letters, digits and hyphens. The app's persistent
+     * AirPlay device ID distinguishes hosts even while Bonjour caches remain. */
+    char label[32];
+    size_t used = 0;
+    for (size_t i = 0; i < bytes && used < sizeof(label) - 1; i++) {
+        unsigned char c = (unsigned char) name[i];
+        if (c < 128 && isalnum(c)) {
+            label[used++] = (char) tolower(c);
+        } else if (used > 0 && label[used - 1] != '-') {
+            label[used++] = '-';
+        }
     }
-    snprintf(dst, dst_len, "%s.local", host);
+    if (used > 0 && label[used - 1] == '-') {
+        used--;
+    }
+    label[used] = '\0';
+    snprintf(d->host_name, sizeof(d->host_name), "%s-%s.local",
+             used ? label : "flowcast", d->hardware_id);
 }
 
 /* ------------------------------------------------------- packet writers */
@@ -187,6 +206,18 @@ static int write_name_c(unsigned char *p, int cap, const char *name, int comp_of
     }
     while (*s) {
         const char *dot = strchr(s, '.');
+        if (s == name) {
+            /* The service instance is a single label, including any dots. */
+            const char *suffixes[] = {"._airplay._tcp.local", "._raop._tcp.local"};
+            size_t total = strlen(name);
+            for (size_t i = 0; i < sizeof(suffixes) / sizeof(*suffixes); i++) {
+                size_t suffix_len = strlen(suffixes[i]);
+                if (total > suffix_len && strcmp(name + total - suffix_len, suffixes[i]) == 0) {
+                    dot = name + total - suffix_len;
+                    break;
+                }
+            }
+        }
         if (last_dot >= 0 && (int) (s - name) == last_dot) {
             if (out + 2 > cap) {
                 return -1;
@@ -237,7 +268,7 @@ static int read_name(const unsigned char *pkt, int len, int off, char *out, int 
             off++;
             break;
         }
-        if (off + 1 + c > len || out_len + c + 2 >= out_cap) {
+        if (c > 63 || off + 1 + c > len || out_len + c + 2 >= out_cap) {
             return -1;
         }
         if (out_len > 0) {
@@ -256,7 +287,7 @@ static int read_name(const unsigned char *pkt, int len, int off, char *out, int 
 static int write_rr_header(unsigned char *pkt, int off, const char *name, int type,
                            int rclass, uint32_t ttl, int rdlen, int comp_off) {
     int n = write_name_c(pkt + off, MDNS_PACKET_MAX - off, name, comp_off);
-    if (n < 0) {
+    if (n < 0 || off + n + 10 + rdlen > MDNS_PACKET_MAX) {
         return -1;
     }
     int out = n;
@@ -499,9 +530,12 @@ static void handle_query(ohos_dnssd_t *d, const unsigned char *pkt, int len, int
     uint32_t addr4 = 0;
     if (family == AF_INET) {
         pthread_mutex_lock(&d->lock);
-        int idx = iface_index_for_fd(d, fd);
+        uint32_t peer = (src && srclen >= sizeof(struct sockaddr_in) && src->sa_family == AF_INET)
+            ? ((const struct sockaddr_in *) src)->sin_addr.s_addr : 0;
+        int idx = iface_index_for_peer(d, fd, peer);
         if (idx >= 0) {
             addr4 = d->addr4[idx];
+            fd = d->sock4[idx];
         }
         pthread_mutex_unlock(&d->lock);
     }
@@ -551,9 +585,9 @@ static void handle_query(ohos_dnssd_t *d, const unsigned char *pkt, int len, int
         } else if ((any || qtype == T_PTR || qtype == T_SRV || qtype == T_TXT) &&
                    strcmp(name, "_raop._tcp.local") == 0) {
             want_raop = 1;
-        } else if (strcmp(name, d->airplay_fqdn) == 0) {
+        } else if (strcasecmp(name, d->airplay_fqdn) == 0) {
             want_ap = 1;
-        } else if (strcmp(name, d->raop_fqdn) == 0) {
+        } else if (strcasecmp(name, d->raop_fqdn) == 0) {
             want_raop = 1;
         } else if ((any || qtype == T_A || qtype == 28) &&
                    strcasecmp(name, d->host_name) == 0) {
@@ -617,10 +651,14 @@ static void *responder_thread(void *arg) {
     ohos_dnssd_t *d = (ohos_dnssd_t *) arg;
     long long last_announce = now_ms();
 
-    while (!d->stop_requested) {
+    for (;;) {
         struct pollfd fds[MDNS_MAX_IFACES + 1];
         int nfds = 0;
         pthread_mutex_lock(&d->lock);
+        if (d->stop_requested) {
+            pthread_mutex_unlock(&d->lock);
+            break;
+        }
         for (int i = 0; i < d->n_ifaces; i++) {
             if (d->sock4[i] >= 0) {
                 fds[nfds].fd = d->sock4[i];
@@ -673,6 +711,133 @@ static void *responder_thread(void *arg) {
     return NULL;
 }
 
+/* Ask for the candidate service and include our proposed SRV record so that
+ * receivers starting together can agree who keeps the unnumbered name. */
+static int build_probe(ohos_dnssd_t *d, unsigned char *packet) {
+    memset(packet, 0, 12);
+    write_u16(packet + 4, 1);
+    write_u16(packet + 8, 1);
+    int name_len = write_name(packet + 12, MDNS_PACKET_MAX - 16, d->airplay_fqdn);
+    if (name_len < 0) {
+        return -1;
+    }
+    int off = 12 + name_len;
+    off += write_u16(packet + off, T_ANY);
+    off += write_u16(packet + off, C_IN);
+    int written = add_srv(packet, off, d->airplay_fqdn, d->host_name,
+                          d->raop_registered ? d->raop_port : d->airplay_port, 120, 0, -1);
+    return written < 0 ? -1 : off + written;
+}
+
+static unsigned read_u16(const unsigned char *data) {
+    return ((unsigned) data[0] << 8) | data[1];
+}
+
+static int conflicting_service(const ohos_dnssd_t *d, const unsigned char *packet, int length) {
+    if (length < 12) {
+        return 0;
+    }
+    int response = (packet[2] & 0x80) != 0;
+    unsigned questions = read_u16(packet + 4);
+    unsigned answers = read_u16(packet + 6);
+    unsigned authority = read_u16(packet + 8);
+    unsigned additional = read_u16(packet + 10);
+    char name[MDNS_NAME_MAX];
+    int off = 12;
+    for (unsigned i = 0; i < questions; i++) {
+        off = read_name(packet, length, off, name, sizeof(name));
+        if (off < 0 || off + 4 > length) {
+            return 0;
+        }
+        off += 4;
+    }
+
+    unsigned port = d->raop_registered ? d->raop_port : d->airplay_port;
+    for (unsigned i = 0; i < answers + authority + additional; i++) {
+        off = read_name(packet, length, off, name, sizeof(name));
+        if (off < 0 || off + 10 > length) {
+            return 0;
+        }
+        unsigned type = read_u16(packet + off);
+        unsigned rclass = read_u16(packet + off + 2) & 0x7fff;
+        int goodbye = (packet[off + 4] | packet[off + 5] | packet[off + 6] | packet[off + 7]) == 0;
+        unsigned size = read_u16(packet + off + 8);
+        off += 10;
+        if (size > (unsigned) (length - off)) {
+            return 0;
+        }
+        if (!goodbye && type == T_SRV && rclass == C_IN && size >= 7 &&
+            strcasecmp(name, d->airplay_fqdn) == 0 &&
+            (response || (i >= answers && i < answers + authority))) {
+            char target[MDNS_NAME_MAX];
+            int end = read_name(packet, length, off + 6, target, sizeof(target));
+            if (end == off + (int) size) {
+                unsigned remote_port = read_u16(packet + off + 4);
+                int order = strcasecmp(target, d->host_name);
+                if (remote_port != port || order != 0) {
+                    /* An established record wins. Between probes the later
+                     * SRV record in canonical order wins (RFC 6762 §8.2). */
+                    if (response || remote_port > port || (remote_port == port && order > 0)) {
+                        return 1;
+                    }
+                }
+            }
+        }
+        off += (int) size;
+    }
+    return 0;
+}
+
+static int claim_service_name(ohos_dnssd_t *d) {
+    struct pollfd sockets[MDNS_MAX_IFACES + 1];
+    int families[MDNS_MAX_IFACES + 1];
+    int count = 0;
+    for (int i = 0; i < d->n_ifaces; i++) {
+        if (d->sock4[i] >= 0) {
+            sockets[count] = (struct pollfd) { .fd = d->sock4[i], .events = POLLIN };
+            families[count++] = AF_INET;
+        }
+    }
+    if (d->sock6 >= 0) {
+        sockets[count] = (struct pollfd) { .fd = d->sock6, .events = POLLIN };
+        families[count++] = AF_INET6;
+    }
+    for (unsigned number = 1; number <= 32; number++) {
+        set_candidate_names(d, number);
+        unsigned char query[MDNS_PACKET_MAX];
+        int length = build_probe(d, query);
+        if (length < 0) {
+            return -1;
+        }
+        int conflict = 0;
+        for (int probe = 0; probe < 3 && !conflict; probe++) {
+            for (int i = 0; i < count; i++) {
+                send_packet(sockets[i].fd, families[i], query, length);
+            }
+            long long deadline = now_ms() + 250;
+            long long remaining;
+            while (!conflict && (remaining = deadline - now_ms()) > 0) {
+                int ready = poll(sockets, (nfds_t) count, (int) remaining);
+                if (ready <= 0) {
+                    break;
+                }
+                for (int i = 0; i < count && !conflict; i++) {
+                    if (sockets[i].revents & POLLIN) {
+                        unsigned char reply[MDNS_PACKET_MAX];
+                        int size = (int) recv(sockets[i].fd, reply, sizeof(reply), MSG_DONTWAIT);
+                        conflict = conflicting_service(d, reply, size);
+                    }
+                }
+            }
+        }
+        if (!conflict) {
+            return 0;
+        }
+    }
+    cast_notify_log(LOGGER_ERR, "[net] no free AirPlay service name");
+    return -1;
+}
+
 static int start_responder(ohos_dnssd_t *d) {
     if (d->running) {
         return 0;
@@ -711,20 +876,23 @@ static int start_responder(ohos_dnssd_t *d) {
     if (opened == 0) {
         return e4 ? e4 : e6;
     }
-    d->stop_requested = 0;
-    d->running = 1;
-    pthread_mutex_unlock(&d->lock);
 
-    if (pthread_create(&d->thread, NULL, responder_thread, d) != 0) {
-        pthread_mutex_lock(&d->lock);
-        d->running = 0;
-        for (int i = 0; i < MDNS_MAX_IFACES; i++) {
-            if (d->sock4[i] >= 0) { close(d->sock4[i]); d->sock4[i] = -1; }
+    d->stop_requested = 0;
+    if (claim_service_name(d) != 0 ||
+        pthread_create(&d->thread, NULL, responder_thread, d) != 0) {
+        for (int i = 0; i < d->n_ifaces; i++) {
+            if (d->sock4[i] >= 0) {
+                close(d->sock4[i]);
+                d->sock4[i] = -1;
+            }
         }
-        if (d->sock6 >= 0) { close(d->sock6); d->sock6 = -1; }
-        pthread_mutex_unlock(&d->lock);
+        if (d->sock6 >= 0) {
+            close(d->sock6);
+            d->sock6 = -1;
+        }
         return -1;
     }
+    d->running = 1;
     return 0;
 }
 
@@ -778,24 +946,16 @@ void *dnssd_private_init(dnssd_t *dnssd_public, int *error) {
     d->sock6 = -1;
     pthread_mutex_init(&d->lock, NULL);
 
-    char hwaddr[2 * MAX_HWADDR_LEN + 1];
     if (!dnssd_public->hw_addr || dnssd_public->hw_addr_len <= 0 ||
         dnssd_public->hw_addr_len > MAX_HWADDR_LEN ||
-        utils_hwaddr_raop(hwaddr, sizeof(hwaddr), dnssd_public->hw_addr,
+        utils_hwaddr_raop(d->hardware_id, sizeof(d->hardware_id), dnssd_public->hw_addr,
                           dnssd_public->hw_addr_len) < 0) {
         if (error) *error = DNSSD_ERROR_HWADDRLEN;
         pthread_mutex_destroy(&d->lock);
         free(d);
         return NULL;
     }
-
-    const char *name = dnssd_public->name ? dnssd_public->name : "HarmonyCast";
-    snprintf(d->raop_instance, sizeof(d->raop_instance), "%s@%s", hwaddr, name);
-    snprintf(d->airplay_instance, sizeof(d->airplay_instance), "%s", name);
-    snprintf(d->raop_fqdn, sizeof(d->raop_fqdn), "%s._raop._tcp.local", d->raop_instance);
-    snprintf(d->airplay_fqdn, sizeof(d->airplay_fqdn), "%s._airplay._tcp.local", d->airplay_instance);
-    make_host_name(d->host_name, sizeof(d->host_name));
-
+    set_candidate_names(d, 1);
     return (void *) d;
 }
 
@@ -989,8 +1149,10 @@ const char *dnssd_get_name(dnssd_t *dnssd_public, int *length) {
         if (length) *length = 0;
         return NULL;
     }
-    if (length) *length = dnssd_public->name_len;
-    return dnssd_public->name;
+    ohos_dnssd_t *d = (ohos_dnssd_t *) dnssd_public->dnssd_private;
+    const char *name = d ? d->airplay_instance : dnssd_public->name;
+    if (length) *length = (int) strlen(name);
+    return name;
 }
 
 const char *dnssd_get_hw_addr(dnssd_t *dnssd_public, int *length) {
@@ -1058,6 +1220,8 @@ void dnssd_destroy(dnssd_t *dnssd_public) {
         dnssd_private_destroy(dnssd_public->dnssd_private);
         dnssd_public->dnssd_private = NULL;
     }
+    free(dnssd_public->name);
+    free(dnssd_public->hw_addr);
     free(dnssd_public);
 }
 
@@ -1130,6 +1294,10 @@ static int open_socket4(uint32_t iface_addr) {
 #endif
     setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
     setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
+#ifdef IP_MULTICAST_ALL
+    int zero = 0;
+    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_ALL, &zero, sizeof(zero));
+#endif
     if (iface_addr) {
         struct in_addr iface;
         iface.s_addr = iface_addr;
@@ -1236,12 +1404,12 @@ static void send_packet(int fd, int family, const unsigned char *pkt, int len) {
 }
 
 /* True for interfaces that can carry mDNS: up, multicast-capable, IPv4, not loopback.
- * HarmonyOS also exposes rmnet, p2p0, dummy0 and ifb interfaces, which must not be
- * advertised on.
+ * Exclude cellular, virtual and compatibility-container interfaces. Their
+ * addresses are unreachable by LAN clients.
  */
 static int iface_usable(const char *name, unsigned int flags, uint32_t addr) {
     static const char *skip_prefix[] = { "rmnet", "dummy", "ifb", "p2p", "sit", "ip6tnl", "ip_vti",
-                                         "nan", "chba", "lo", NULL };
+                                         "nan", "chba", "anco", "lo", NULL };
     if (!name || !addr) {
         return 0;
     }
@@ -1272,7 +1440,7 @@ static int enumerate_ifaces4(ohos_dnssd_t *d) {
     struct ifaddrs *list = NULL;
     d->n_ifaces = 0;
     if (getifaddrs(&list) != 0) {
-        return -1;
+        list = NULL;
     }
     for (struct ifaddrs *ifa = list; ifa && d->n_ifaces < MDNS_MAX_IFACES; ifa = ifa->ifa_next) {
         if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) {
@@ -1306,7 +1474,9 @@ static int enumerate_ifaces4(ohos_dnssd_t *d) {
         cast_notify_log(LOGGER_INFO, msg);
         d->n_ifaces++;
     }
-    freeifaddrs(list);
+    if (list) {
+        freeifaddrs(list);
+    }
     if (d->n_ifaces == 0) {
         /* fall back to the old default-route probe so we degrade instead of dying */
         uint32_t addr = detect_local_ipv4();
@@ -1322,12 +1492,22 @@ static int enumerate_ifaces4(ohos_dnssd_t *d) {
     return d->n_ifaces > 0 ? 0 : -1;
 }
 
-/* Which interface should answer a query that arrived on fd? */
-static int iface_index_for_fd(ohos_dnssd_t *d, int fd) {
+/* A unicast question can arrive on any socket bound to INADDR_ANY.
+ * Prefer the interface on the sender's subnet over the receiving socket. */
+static int iface_index_for_peer(const ohos_dnssd_t *d, int fd, uint32_t peer) {
+    int fallback = -1;
+    int best = -1;
+    uint32_t best_mask = 0;
     for (int i = 0; i < d->n_ifaces; i++) {
-        if (d->sock4[i] == fd) {
-            return i;
+        if (d->sock4[i] < 0) continue;
+        if (d->sock4[i] == fd) fallback = i;
+        uint32_t mask = d->mask4[i].s_addr;
+        if (peer && (peer & mask) == (d->addr4[i] & mask) &&
+            (best < 0 || ntohl(mask) > best_mask ||
+             (ntohl(mask) == best_mask && d->sock4[i] == fd))) {
+            best = i;
+            best_mask = ntohl(mask);
         }
     }
-    return -1;
+    return best >= 0 ? best : fallback;
 }

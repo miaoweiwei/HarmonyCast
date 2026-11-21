@@ -70,12 +70,12 @@ export class ReceiverRuntime implements SessionResources {
       // This represents the real incoming video, not silent audio or a synthetic player.
       if (this.media === null) {
         this.media = await avSession.createAVSession(context, 'HarmonyCast', 'video');
-        await this.media.setAVMetadata({ assetId: 'airplay-live', title: 'HarmonyCast 无线显示' });
+        await this.media.setAVMetadata({ assetId: 'airplay-live', title: 'FlowCast 无线显示' });
         await this.media.setAVPlaybackState({ state: avSession.PlaybackState.PLAYBACK_STATE_PLAY });
         await this.media.activate();
       }
       const agent = await wantAgent.getWantAgent({
-        wants: [{ bundleName: 'com.harmonycast.receiver', abilityName: 'EntryAbility' }],
+        wants: [{ bundleName: context.abilityInfo.bundleName, abilityName: 'EntryAbility' }],
         actionType: wantAgent.OperationType.START_ABILITY, requestCode: 0,
         actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
       });

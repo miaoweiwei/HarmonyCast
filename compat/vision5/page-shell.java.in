@@ -1,0 +1,57 @@
+package PACKAGE_NAME;
+
+import android.database.ContentObserver;
+import android.os.Bundle;
+import android.os.Handler;
+import android.provider.Settings;
+import android.util.Log;
+import ohos.abilityshell.AbilityShellActivity;
+
+public class SHELL_NAME extends AbilityShellActivity {
+    private static final String NAME_PROPERTY = "com.miaoweiwei.flowcast.visionDeviceName";
+    // Order used by the Vision Settings application when displaying the device name.
+    private static final String[] NAME_KEYS = {
+        "unified_device_name", "unified_display_device_name", "unified_default_device_name", "device_name"
+    };
+    private ContentObserver nameChanges;
+
+    private void refreshDeviceName() {
+        for (String key : NAME_KEYS) {
+            try {
+                String value = Settings.Global.getString(getContentResolver(), key);
+                if (value != null && !value.trim().isEmpty()) {
+                    // The host Activity and FA use separate compilation targets in the same app process.
+                    System.setProperty(NAME_PROPERTY, value.trim());
+                    Log.i("FlowCastName", "Receiver name supplied by " + key);
+                    return;
+                }
+            } catch (RuntimeException unavailable) {
+                Log.w("FlowCastName", "Cannot read " + key, unavailable);
+            }
+        }
+        System.clearProperty(NAME_PROPERTY);
+    }
+
+    @Override public void onCreate(Bundle savedInstanceState) {
+        setTheme(android.R.style.Theme_Material_NoActionBar_Fullscreen);
+        nameChanges = new ContentObserver(new Handler(getMainLooper())) {
+            @Override public void onChange(boolean selfChange) {
+                refreshDeviceName();
+            }
+        };
+        try {
+            for (String key : NAME_KEYS) {
+                getContentResolver().registerContentObserver(Settings.Global.getUriFor(key), false, nameChanges);
+            }
+        } catch (RuntimeException unavailable) {
+            Log.w("FlowCastName", "Cannot observe device name changes", unavailable);
+        }
+        refreshDeviceName();
+        super.onCreate(savedInstanceState);
+    }
+
+    @Override public void onDestroy() {
+        if (nameChanges != null) getContentResolver().unregisterContentObserver(nameChanges);
+        super.onDestroy();
+    }
+}

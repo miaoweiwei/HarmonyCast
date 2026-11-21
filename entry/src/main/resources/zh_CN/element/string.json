@@ -1,0 +1,9 @@
+{
+  "string": [
+    { "name": "reason_airplay_name", "value": "读取本机设备名称，供局域网中的 AirPlay 发送端显示。" },
+    {
+      "name": "EntryAbility_label",
+      "value": "流光易显"
+    }
+  ]
+}
