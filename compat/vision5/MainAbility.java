@@ -59,6 +59,7 @@ public final class MainAbility extends Ability {
     private Image picture;
     private Text status;
     private Text service;
+    private String advertisedName = "";
     private Text metrics;
     private Text resolutionInfo;
     private Text negotiationInfo;
@@ -67,6 +68,7 @@ public final class MainAbility extends Ability {
     private Button settingsButton;
     private Button diagnosticsButton;
     private Button audioButton;
+    private Button hidePanelButton;
     private Button fitButton;
     private Button fillButton;
     private Button liveButton;
@@ -95,6 +97,7 @@ public final class MainAbility extends Ability {
         boolean ready, busy;
         int completedId, status;
         int clients, videoFrames, audioFrames;
+        String serviceName;
 
         static Stats read(DataInputStream input) throws IOException {
             Stats stats = new Stats();
@@ -109,7 +112,13 @@ public final class MainAbility extends Ability {
             stats.clients = input.readInt();
             stats.videoFrames = input.readInt();
             stats.audioFrames = input.readInt();
-            input.readInt(); // Reserved on the wire.
+            int nameBytes = input.readInt();
+            if (nameBytes < 0 || nameBytes > 63) throw new IOException("无效的 AirPlay 名称长度");
+            if (nameBytes > 0) {
+                byte[] encoded = new byte[nameBytes];
+                input.readFully(encoded);
+                stats.serviceName = new String(encoded, StandardCharsets.UTF_8);
+            }
             return stats;
         }
     }
@@ -292,7 +301,7 @@ public final class MainAbility extends Ability {
         audioButton = button(playback, "投屏声音", this::toggleAudio);
         fitButton = button(playback, "等比适配", () -> changeFit(false));
         fillButton = button(playback, "铺满裁剪", () -> changeFit(true));
-        button(playback, "隐藏面板", () -> setPanelVisible(false));
+        hidePanelButton = button(playback, "隐藏面板", () -> setPanelVisible(false));
         line(settingsPane, "等比适配保留完整画面，铺满会裁掉边缘。遥控器按确认键显示面板。", 15);
     }
 
@@ -387,6 +396,7 @@ public final class MainAbility extends Ability {
     }
 
     private void setPanelVisible(boolean visible) {
+        visible = TvStandby.panelVisible(visible, showingVideo);
         if (videoLayer != null) videoLayer.setShown(!visible && showingVideo);
         panel.setVisibility(visible ? Component.VISIBLE : Component.HIDE);
         if (visible && showingVideo) repaintLastFrame();
@@ -478,6 +488,13 @@ public final class MainAbility extends Ability {
     }
 
     private void refresh() {
+        boolean homePane = settingsPane.getVisibility() != Component.VISIBLE &&
+            diagnosticsPane.getVisibility() != Component.VISIBLE;
+        String serviceText = TvStandby.serviceText(advertisedName, starting && !closing,
+            connections > 0 || showingVideo, homePane);
+        if (!serviceText.equals(service.getText())) service.setText(serviceText);
+        service.setVisibility(serviceText.isEmpty() ? Component.HIDE : Component.VISIBLE);
+        enable(hidePanelButton, showingVideo);
         metrics.setText("连接数 " + connections + "   帧 " + stats.videoFrames + "   解码 " + decoded +
             (pictureWidth > 0 ? "   实际接收 " + dimensions(pictureWidth, pictureHeight) : ""));
         if (settingsPane.getVisibility() == Component.VISIBLE) {
@@ -665,7 +682,7 @@ public final class MainAbility extends Ability {
 
     private void pollStats(Socket client) {
         if (client != bridge || closing || destroyed) return;
-        command(4, 0, 0);
+        command(4, 1, 0); // Request the current DNS-SD name with this stats snapshot.
         getUITaskDispatcher().delayDispatch(() -> pollStats(client), 1000);
     }
 
@@ -745,7 +762,8 @@ public final class MainAbility extends Ability {
                     if (bridge != client) return;
                     diagnostics.event("接收器就绪");
                     status.setText("等待连接");
-                    service.setText("AirPlay 名称: " + name);
+                    advertisedName = name;
+                    refresh();
                     stopButton.requestFocus();
                     command(1, target.width, target.height);
                     command(3, audioEnabled ? 1 : 0, 0);
@@ -781,11 +799,11 @@ public final class MainAbility extends Ability {
                 connections = decoded = videoWidth = videoHeight = 0;
                 stats = new Stats();
                 nativePending = false;
+                advertisedName = "";
                 diagnostics.event(finished.equals("已停止") ? "接收已停止" : "接收失败");
                 syncScreenOn();
                 clearPicture();
                 status.setText(finished);
-                service.setText("");
                 enable(startButton, true);
                 enable(stopButton, false);
                 startButton.requestFocus();
@@ -820,6 +838,7 @@ public final class MainAbility extends Ability {
                     return;
                 }
                 stats = snapshot;
+                if (snapshot.serviceName != null) advertisedName = snapshot.serviceName;
                 if (connections != snapshot.clients) {
                     connections = snapshot.clients;
                     syncScreenOn();
@@ -874,6 +893,8 @@ public final class MainAbility extends Ability {
                     stats = new Stats();
                     clearPicture();
                     status.setText("等待连接");
+                } else if (!showingVideo) {
+                    status.setText("发送端已连接");
                 }
                 refresh();
             });
@@ -1084,6 +1105,7 @@ public final class MainAbility extends Ability {
             if (!showingVideo) {
                 showingVideo = true;
                 status.setText("正在投屏");
+                refresh();
                 if (settingsPane.getVisibility() != Component.VISIBLE &&
                     diagnosticsPane.getVisibility() != Component.VISIBLE) setPanelVisible(false);
             }
@@ -1137,6 +1159,7 @@ public final class MainAbility extends Ability {
         status.setText("正在停止");
         enable(stopButton, false);
         stopReceiver();
+        refresh();
         syncScreenOn();
     }
 

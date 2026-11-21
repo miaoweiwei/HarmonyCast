@@ -34,8 +34,10 @@ void cast_get_display_sizes(int *requested_width, int *requested_height,
 /* Echo back the DNS-SD TXT records so ArkTS can publish them via @ohos.net.mdns. */
 const char *cast_get_raop_txt(int *len);
 const char *cast_get_airplay_txt(int *len);
-const char *cast_get_service_name(void);
-const char *cast_get_service_host(void);   /* "aa:bb:cc:dd:ee:ff@Name" for _raop._tcp */
+/* A DNS-SD instance label has at most 63 UTF-8 bytes. The caller owns
+ * the snapshot; it remains valid across network changes and receiver stop. */
+enum { CAST_SERVICE_NAME_CAPACITY = 64 };
+void cast_copy_service_name(char name[CAST_SERVICE_NAME_CAPACITY]);
 int cast_get_http_port(void);
 
 /* Statistics for the UI. */

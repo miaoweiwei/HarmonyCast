@@ -14,6 +14,7 @@ import libentry from "libentry.so";
 import { picker, fileIo } from "@kit.CoreFileKit";
 import { detectDisplayModes, DisplayMode } from "../services/DisplayModes";
 import { diagnostics } from "../services/Diagnostics";
+import { panelVisible, sessionPhase, serviceText } from "../services/ReceiverPanel";
 import { ReceiverName } from "../services/ReceiverName";
 import { receiverRuntime } from "../services/ReceiverRuntime";
 
@@ -24,7 +25,7 @@ const PREF_NAME: string = "harmonycast_settings";
 @Entry
 @Component
 struct Index {
-  @State receiverState: string = "STOPPED";
+  @State receiverPhase: string = "STOPPED";
   @State statusText: string = "就绪";
   @State serviceName: string = "";
   @State frameCount: number = 0;
@@ -93,6 +94,10 @@ struct Index {
     }
     if (this.diagnosticsVisible) {
       this.diagnosticsVisible = false;
+      return true;
+    }
+    if (this.settingsVisible) {
+      this.settingsVisible = false;
       return true;
     }
     if (this.landscapeLocked) {
@@ -211,37 +216,56 @@ struct Index {
       onAudioFormat: (fmt: libentry.AudioFormat) => {
         this.pushLog("audio ct=" + fmt.ct + " " + fmt.sampleRate + "Hz x" + fmt.channels);
       },
-      onConnCount: (count: number) => {
-        this.connCount = count;
-        if (count > 0) {
-          this.uiVisible = false;
-        }
-        if (count === 0) {
-          receiverRuntime.lifecycle.setActive(false);
-          this.clientName = "";
-          this.lastWidth = 0;
-          this.lastHeight = 0;
-          this.offeredWidth = 0;
-          this.offeredHeight = 0;
-          this.statusText = "等待连接";
-          this.uiVisible = true;
-          if (this.namePending) this.refreshReceiverName();
-        }
+      onConnCount: (_count: number) => {
+        this.syncSession();
       },
       onClient: (name: string, model: string, deviceId: string) => {
-        this.clientName = name.length > 0 ? name : model;
-        this.statusText = "已连接: " + this.clientName;
+        this.syncSession();
+        if (this.connCount > 0) this.clientName = name.length > 0 ? name : model;
         this.pushLog("client " + name + " / " + model + " / " + deviceId);
       },
       onMirrorRunning: (running: boolean) => {
-        receiverRuntime.lifecycle.setActive(running);
-        this.statusText = running ? "正在投屏" : "已停止投屏";
-        this.uiVisible = !running;
+        this.syncSession(running);
       },
       onLog: (level: number, msg: string) => {
         this.pushLog(msg);
       }
     });
+  }
+
+  private syncSession(mirroring: boolean = this.receiverPhase === "MIRRORING"): void {
+    if (this.receiverPhase === "STOPPED") return;
+    // The connection and mirror callbacks can arrive in either order.
+    this.connCount = libentry.getStats().connections;
+    const next = sessionPhase(this.receiverPhase, this.connCount, mirroring);
+    if (next !== this.receiverPhase) {
+      this.receiverPhase = next;
+      receiverRuntime.lifecycle.setActive(next === "MIRRORING");
+      if (!this.uiVisible && next !== "MIRRORING") {
+        this.settingsVisible = false;
+        this.diagnosticsVisible = false;
+      }
+      this.uiVisible = panelVisible(false, next);
+    }
+    if (next === "WAITING") {
+      this.clientName = "";
+      this.lastWidth = 0;
+      this.lastHeight = 0;
+      this.offeredWidth = 0;
+      this.offeredHeight = 0;
+      if (this.namePending) this.refreshReceiverName();
+    }
+  }
+
+  private sessionStatus(): string {
+    if (this.receiverPhase === "WAITING") return "等待连接";
+    if (this.receiverPhase === "MIRRORING") return "正在投屏";
+    if (this.receiverPhase === "CONNECTED") return this.clientName ? "已连接：" + this.clientName : "正在连接";
+    return this.statusText;
+  }
+
+  private setPanelVisible(requested: boolean): void {
+    this.uiVisible = panelVisible(requested, this.receiverPhase);
   }
 
   private createReceiverMac(): string {
@@ -262,7 +286,7 @@ struct Index {
 
   private refreshReceiverName(): void {
     const name = this.configuredDeviceName();
-    this.namePending = this.receiverState === "RUNNING" && name !== this.requestedName;
+    this.namePending = this.receiverPhase !== "STOPPED" && name !== this.requestedName;
     if (this.namePending && libentry.getStats().connections === 0) {
       this.stopReceiver();
       this.startReceiver();
@@ -331,8 +355,7 @@ struct Index {
     });
     hilog.info(0x0001, "HarmonyCast", "libentry.start returned " + rc);
     if (rc === 0) {
-      this.receiverState = "RUNNING";
-      this.statusText = "等待连接";
+      this.receiverPhase = "WAITING";
       this.serviceName = libentry.getServiceName();
       this.pushLog("started " + advertised.w + "x" + advertised.h + " audio=" + (this.audioEnabled ? "on" : "off"));
       this.startStatsTimer();
@@ -343,11 +366,12 @@ struct Index {
   }
 
   private stopReceiver(): void {
+    this.receiverPhase = "STOPPED";
+    this.uiVisible = true;
     receiverRuntime.lifecycle.setActive(false);
     libentry.stop();
     diagnostics.sample(libentry.getStats(), Date.now());
     diagnostics.lastDisconnect = "用户停止接收";
-    this.receiverState = "STOPPED";
     this.serviceName = "";
     this.statusText = "已停止";
     this.clientName = "";
@@ -406,16 +430,16 @@ struct Index {
   }
 
   private applyResolutionNow(): void {
-    if (this.receiverState !== "RUNNING" || this.connCount === 0 || this.nativeBusy) {
+    if (this.receiverPhase === "STOPPED" || this.connCount === 0 || this.nativeBusy) {
       return;
     }
     this.getUIContext().getPromptAction().showDialog({
       title: "断开并应用分辨率？",
       message: "目标 " + this.requestedWidth + " x " + this.requestedHeight +
-        "。当前投屏将断开，请在 Mac 上重新选择 HarmonyCast。实际接收尺寸由发送端协商决定。",
+        "。当前投屏将断开，请在 Mac 的屏幕镜像中重新选择“" + this.serviceName + "”。实际接收尺寸由发送端协商决定。",
       buttons: [{ text: "取消", color: "#999999" }, { text: "断开并应用", color: "#2F6FED" }]
     }).then((result) => {
-      if (result.index === 1 && this.receiverState === "RUNNING" && this.connCount > 0) {
+      if (result.index === 1 && this.receiverPhase !== "STOPPED" && this.connCount > 0) {
         this.stopReceiver();
         this.startReceiver();
       }
@@ -430,6 +454,9 @@ struct Index {
     }
     this.timer = setInterval(() => {
       const stats: libentry.CastStats = libentry.getStats();
+      if (this.receiverPhase !== "STOPPED") {
+        this.serviceName = libentry.getServiceName();
+      }
       diagnostics.sample(stats, Date.now());
       this.diagnosticSummary = diagnostics.describe(receiverRuntime.lifecycle.state);
       this.diagnosticEvents = diagnostics.events.slice().reverse();
@@ -585,7 +612,8 @@ struct Index {
           .onClick(() => { this.fillScreen = true; })
         Button("隐藏面板")
           .fontSize(13)
-          .onClick(() => { this.uiVisible = false; })
+          .enabled(this.receiverPhase === "MIRRORING")
+          .onClick(() => this.setPanelVisible(false))
       }
       .width("100%")
       Text("等比适配保留完整画面；铺满会裁掉边缘。轻触画面显示控制。自动旋转遵循系统旋转开关，也可点横屏观看。")
@@ -643,9 +671,9 @@ struct Index {
                 .fontSize(28)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(Color.White)
-              Text(this.statusText)
+              Text(this.sessionStatus())
                 .fontSize(16)
-                .fontColor(this.receiverState === "RUNNING" ? "#7CFC9A" : "#AAAAAA")
+                .fontColor(this.receiverPhase !== "STOPPED" ? "#7CFC9A" : "#AAAAAA")
             }
             .width("100%")
 
@@ -653,11 +681,11 @@ struct Index {
               Button("启动接收")
                 .margin({ right: 8, bottom: 8 })
                 .onClick(() => this.startReceiver())
-                .enabled(this.receiverState === "STOPPED")
+                .enabled(this.receiverPhase === "STOPPED")
               Button("停止")
                 .margin({ right: 8, bottom: 8 })
                 .onClick(() => this.stopReceiver())
-                .enabled(this.receiverState === "RUNNING")
+                .enabled(this.receiverPhase !== "STOPPED")
               if (this.canRotate) {
                 Button(this.landscapeLocked ? "跟随系统" : "横屏观看")
                   .margin({ right: 8, bottom: 8 })
@@ -679,7 +707,7 @@ struct Index {
               this.diagnosticsPanel()
             }
             if (this.serviceName.length > 0) {
-              Text("AirPlay 名称: " + this.serviceName)
+              Text(serviceText(this.receiverPhase, this.serviceName, !this.settingsVisible && !this.diagnosticsVisible))
                 .fontSize(14)
                 .fontColor("#DDDDDD")
             }
@@ -721,8 +749,6 @@ struct Index {
     .width("100%")
     .height("100%")
     .backgroundColor(Color.Black)
-    .onClick(() => {
-      this.uiVisible = !this.uiVisible;
-    })
+    .onClick(() => this.setPanelVisible(!this.uiVisible))
   }
 }

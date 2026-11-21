@@ -53,11 +53,11 @@ int main(void) {
     assert(build_probe(&service, packet) > 12);
 
     service.n_ifaces = 2;
-    service.sock4[0] = 3;
-    service.sock4[1] = 4;
-    service.addr4[0] = inet_addr("192.0.2.57");
-    service.addr4[1] = inet_addr("198.51.100.1");
-    service.mask4[0].s_addr = service.mask4[1].s_addr = inet_addr("255.255.255.0");
+    service.ifaces[0].fd = 3;
+    service.ifaces[1].fd = 4;
+    service.ifaces[0].addr = inet_addr("192.0.2.57");
+    service.ifaces[1].addr = inet_addr("198.51.100.1");
+    service.ifaces[0].mask = service.ifaces[1].mask = inet_addr("255.255.255.0");
     assert(iface_index_for_peer(&service, 4, inet_addr("192.0.2.61")) == 0);
     assert(iface_index_for_peer(&service, 3, inet_addr("198.51.100.20")) == 1);
     return 0;

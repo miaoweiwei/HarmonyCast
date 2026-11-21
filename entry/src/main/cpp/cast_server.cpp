@@ -45,11 +45,7 @@ struct CastState {
     int offered_height = 0;
     int codec = 0;
     int http_port = 0;
-    std::string name;
-    std::string mac;
     std::string pin;
-    std::string raop_service_name;
-    std::string airplay_service_name;
     std::mutex lock;
 };
 
@@ -442,7 +438,7 @@ extern "C" int cast_start(const cast_config_t *config) {
     }
 
     /* remember our identity for DNS-SD */
-    g_state.name = (config->name && *config->name) ? config->name : "HarmonyCast";
+    const char *requested_name = (config->name && *config->name) ? config->name : "HarmonyCast";
     if (config->mac) {
         host_parse_mac_address(config->mac);
     }
@@ -452,8 +448,7 @@ extern "C" int cast_start(const cast_config_t *config) {
     snprintf(mac_str, sizeof(mac_str), "%02X:%02X:%02X:%02X:%02X:%02X",
              mac_len > 0 ? mac[0] : 0, mac_len > 1 ? mac[1] : 0, mac_len > 2 ? mac[2] : 0,
              mac_len > 3 ? mac[3] : 0, mac_len > 4 ? mac[4] : 0, mac_len > 5 ? mac[5] : 0);
-    g_state.mac = mac_str;
-    host_set_name(g_state.name.c_str());
+    host_set_name(requested_name);
     if (config->keyfile && *config->keyfile) {
         host_set_pem_path(config->keyfile);
     }
@@ -471,7 +466,7 @@ extern "C" int cast_start(const cast_config_t *config) {
     raop_set_log_level(raop, config->log_level > 0 ? config->log_level : LOGGER_INFO);
 
     /* nohold = 1: a new client may take over the display from an old one */
-    if (raop_init2(raop, 1, g_state.mac.c_str(),
+    if (raop_init2(raop, 1, mac_str,
                    (config->keyfile && *config->keyfile) ? config->keyfile : nullptr) != 0) {
         cast_notify_log(LOGGER_ERR, "raop_init2 failed (pairing key / http daemon)");
         raop_destroy(raop);
@@ -521,7 +516,7 @@ extern "C" int cast_start(const cast_config_t *config) {
 
     /* Publish DNS-SD records with the native responder on both SDK generations. */
     int dnssd_error = 0;
-    dnssd_t *dnssd = dnssd_init(g_state.name.c_str(), (int) g_state.name.size(),
+    dnssd_t *dnssd = dnssd_init(requested_name, (int) strlen(requested_name),
                                 (const char *) host_get_mac_address(&mac_len), mac_len,
                                 (unsigned char) (config->pin > 0 ? 1 : 0), &dnssd_error);
     if (!dnssd) {
@@ -571,12 +566,12 @@ extern "C" int cast_start(const cast_config_t *config) {
         dnssd_destroy(dnssd);
         return -6;
     }
-    const char *service_name = dnssd_get_name(dnssd, nullptr);
+    char service_name[CAST_SERVICE_NAME_CAPACITY];
+    snprintf(service_name, sizeof(service_name), "%s", dnssd_get_name(dnssd, nullptr));
     host_set_name(service_name);
 
     {
         std::lock_guard<std::mutex> guard(g_state.lock);
-        g_state.name = service_name;
         g_state.raop = raop;
         g_state.dnssd = dnssd;
         g_state.running = true;
@@ -585,14 +580,10 @@ extern "C" int cast_start(const cast_config_t *config) {
         g_state.width = 0;
         g_state.height = 0;
         g_state.codec = 0;
-        char raop_name[300];
-        snprintf(raop_name, sizeof(raop_name), "%s@%s", g_state.mac.c_str(), g_state.name.c_str());
-        g_state.raop_service_name = raop_name;
-        g_state.airplay_service_name = g_state.name;
     }
 
     char msg[256];
-    snprintf(msg, sizeof(msg), "listening on TCP port %d as '%s'", (int) raop_port, g_state.name.c_str());
+    snprintf(msg, sizeof(msg), "listening on TCP port %d as '%s'", (int) raop_port, service_name);
     cast_notify_log(LOGGER_INFO, msg);
     return 0;
 }
@@ -652,14 +643,10 @@ extern "C" const char *cast_get_airplay_txt(int *len) {
     return dnssd_get_airplay_txt(g_state.dnssd, len);
 }
 
-extern "C" const char *cast_get_service_name(void) {
+extern "C" void cast_copy_service_name(char name[CAST_SERVICE_NAME_CAPACITY]) {
     std::lock_guard<std::mutex> guard(g_state.lock);
-    return g_state.name.c_str();
-}
-
-extern "C" const char *cast_get_service_host(void) {
-    std::lock_guard<std::mutex> guard(g_state.lock);
-    return g_state.raop_service_name.c_str();
+    const char *claimed = g_state.dnssd ? dnssd_get_name(g_state.dnssd, nullptr) : nullptr;
+    snprintf(name, CAST_SERVICE_NAME_CAPACITY, "%s", claimed ? claimed : "");
 }
 
 extern "C" int cast_get_http_port(void) {

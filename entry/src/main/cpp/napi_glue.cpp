@@ -553,9 +553,10 @@ static napi_value n_is_running(napi_env env, napi_callback_info info) {
 
 static napi_value n_get_service_name(napi_env env, napi_callback_info info) {
     (void) info;
-    const char *name = cast_get_service_name();
+    char name[CAST_SERVICE_NAME_CAPACITY];
+    cast_copy_service_name(name);
     napi_value out;
-    napi_create_string_utf8(env, name ? name : "", NAPI_AUTO_LENGTH, &out);
+    napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &out);
     return out;
 }
 

@@ -48,22 +48,27 @@ bool send_header(int type, int first, int second, uint64_t extra = 0) {
     return ready && send_bytes(header, sizeof(header));
 }
 
-void send_stats() {
+void send_stats(bool include_name) {
     int requested_w, requested_h, offered_w, offered_h, clients, video, audio;
     cast_get_display_sizes(&requested_w, &requested_h, &offered_w, &offered_h);
     cast_get_stats(&clients, &video, &audio, nullptr, nullptr, nullptr);
     airplay_event_status_t events{};
     airplay_events_get_status(&events);
+    char name[CAST_SERVICE_NAME_CAPACITY] = {};
+    if (include_name) cast_copy_service_name(name);
+    const auto name_length = static_cast<uint32_t>(std::strlen(name));
     uint32_t values[] = {
         static_cast<uint32_t>(requested_w), static_cast<uint32_t>(requested_h),
         static_cast<uint32_t>(offered_w), static_cast<uint32_t>(offered_h),
         static_cast<uint32_t>(events.ready), static_cast<uint32_t>(events.busy),
         events.completed_id, static_cast<uint32_t>(events.status),
-        static_cast<uint32_t>(clients), static_cast<uint32_t>(video), static_cast<uint32_t>(audio), 0
+        static_cast<uint32_t>(clients), static_cast<uint32_t>(video), static_cast<uint32_t>(audio), name_length
     };
     for (auto &value : values) value = htonl(value);
     std::lock_guard<std::mutex> lock(bridge_lock);
-    if (send_header(-1, 0, 0)) send_bytes(values, sizeof(values));
+    if (send_header(-1, 0, 0) && send_bytes(values, sizeof(values)) && name_length > 0) {
+        send_bytes(name, name_length);
+    }
 }
 
 void handle_controls() {
@@ -92,7 +97,7 @@ void handle_controls() {
             audio_renderer_set_enabled(x != 0);
             break;
         case 4:
-            send_stats();
+            send_stats(x == 1);
             break;
         default:
             return;
@@ -169,7 +174,8 @@ int main(int argc, char **argv) {
     if (cast_start(&config) != 0) return 4;
     {
         std::lock_guard<std::mutex> lock(bridge_lock);
-        const char *name = cast_get_service_name();
+        char name[CAST_SERVICE_NAME_CAPACITY];
+        cast_copy_service_name(name);
         const uint32_t length = std::strlen(name);
         const uint32_t header[] = {htonl(cast_get_http_port()), htonl(length)};
         ready = send_bytes(header, sizeof(header)) && send_bytes(name, length);

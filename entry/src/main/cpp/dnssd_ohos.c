@@ -36,6 +36,9 @@
 #include <sys/time.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#ifdef __linux__
+#include <linux/rtnetlink.h>
+#endif
 
 #include "dnssd.h"
 #include "dnssdint.h"
@@ -53,6 +56,8 @@
 #define MDNS_TTL_SERVICE 4500
 #define MDNS_ANNOUNCE_MS (120 * 1000)
 #define MDNS_MAX_IFACES  8
+#define MDNS_REFRESH_MS  2000
+#define MDNS_NAME_CHOICES 32
 
 #define T_A    1
 #define T_PTR  12
@@ -61,6 +66,15 @@
 #define T_ANY  255
 #define C_IN   1
 #define C_ANY  255
+
+typedef struct {
+    char name[IFNAMSIZ];
+    unsigned index;
+    int expired;
+    uint32_t addr;
+    uint32_t mask;
+    int fd;
+} mdns_iface4;
 
 typedef struct ohos_dnssd_s {
     dnssd_t *pub;
@@ -85,10 +99,11 @@ typedef struct ohos_dnssd_s {
     /* One mDNS socket per usable IPv4 interface. A phone that is both a hotspot
      * on one subnet and a Wi-Fi client on another must answer on both, otherwise
      * the AirPlay sender on the hotspot subnet never discovers us. */
-    int sock4[MDNS_MAX_IFACES];
-    uint32_t addr4[MDNS_MAX_IFACES];
-    struct in_addr net4[MDNS_MAX_IFACES];
-    struct in_addr mask4[MDNS_MAX_IFACES];
+    mdns_iface4 ifaces[MDNS_MAX_IFACES];
+    unsigned name_number;
+    /* dnssd_get_name returns borrowed strings to RTSP request threads. Once
+     * published a slot stays immutable until the receiver is destroyed. */
+    char published_names[MDNS_NAME_CHOICES][64];
     int n_ifaces;
     int sock6;
     int running;
@@ -101,7 +116,8 @@ typedef struct ohos_dnssd_s {
 static int iface_usable(const char *name, unsigned int flags, uint32_t addr);
 static int open_socket4(uint32_t iface_addr);
 static int open_socket6(void);
-static int enumerate_ifaces4(ohos_dnssd_t *d);
+static int enumerate_ifaces4(mdns_iface4 *ifaces);
+static int refresh_interfaces(ohos_dnssd_t *d);
 static int iface_index_for_peer(const ohos_dnssd_t *d, int fd, uint32_t peer);
 static void send_packet(int fd, int family, const unsigned char *pkt, int len);
 static void send_packet_to(int fd, int family, const unsigned char *pkt, int len,
@@ -129,6 +145,7 @@ static int txt_add(unsigned char *buf, int *len, const char *key, const char *va
 }
 
 static void set_candidate_names(ohos_dnssd_t *d, unsigned number) {
+    d->name_number = number;
     const char *name = d->pub->name;
     char suffix[16] = "";
     if (number > 1) {
@@ -460,40 +477,36 @@ static int build_announce(ohos_dnssd_t *d, unsigned char *pkt, int family,
     return off;
 }
 
-static void announce_all(ohos_dnssd_t *d, uint32_t ttl, int goodbye) {
-    unsigned char pkt[MDNS_PACKET_MAX];
-    int fds[MDNS_MAX_IFACES];
-    uint32_t addrs[MDNS_MAX_IFACES];
-    int n;
-    int include_ap;
-    int include_raop;
-    int fd6;
-    pthread_mutex_lock(&d->lock);
-    include_ap = d->airplay_registered;
-    include_raop = d->raop_registered;
-    n = d->n_ifaces;
-    for (int i = 0; i < n; i++) {
-        fds[i] = d->sock4[i];
-        addrs[i] = d->addr4[i];
-    }
-    fd6 = d->sock6;
-    pthread_mutex_unlock(&d->lock);
+/* These sends are nonblocking. Keep the descriptors and their records under
+ * the same lock so withdrawal, refresh and publication cannot use a recycled fd. */
+enum { RECORD_RAOP = 1, RECORD_AIRPLAY = 2, RECORD_HOST = 4 };
 
-    if (!include_ap && !include_raop) {
-        return;
+static unsigned active_records(const ohos_dnssd_t *d) {
+    unsigned services = (d->raop_registered ? RECORD_RAOP : 0) |
+                        (d->airplay_registered ? RECORD_AIRPLAY : 0);
+    return services ? services | RECORD_HOST : 0;
+}
+
+static void announce_on(ohos_dnssd_t *d, int fd, int family, uint32_t address,
+                        uint32_t ttl, unsigned records) {
+    if (fd < 0 || !records) return;
+    unsigned char packet[MDNS_PACKET_MAX];
+    int len = build_announce(d, packet, family, records & RECORD_AIRPLAY, records & RECORD_RAOP,
+                             records & RECORD_HOST, ttl, ttl == 0, address);
+    send_packet(fd, family, packet, len);
+}
+
+static void announce_all_locked(ohos_dnssd_t *d, uint32_t ttl, unsigned records) {
+    for (int i = 0; i < d->n_ifaces; i++) {
+        announce_on(d, d->ifaces[i].fd, AF_INET, d->ifaces[i].addr, ttl, records);
     }
-    for (int i = 0; i < n; i++) {
-        if (fds[i] < 0) {
-            continue;
-        }
-        int len = build_announce(d, pkt, AF_INET, include_ap, include_raop, 1, ttl, goodbye,
-                                 addrs[i]);
-        send_packet(fds[i], AF_INET, pkt, len);
-    }
-    if (fd6 >= 0) {
-        int len = build_announce(d, pkt, AF_INET6, include_ap, include_raop, 0, ttl, goodbye, 0);
-        send_packet(fd6, AF_INET6, pkt, len);
-    }
+    announce_on(d, d->sock6, AF_INET6, 0, ttl, records);
+}
+
+static void announce_all(ohos_dnssd_t *d, uint32_t ttl) {
+    pthread_mutex_lock(&d->lock);
+    announce_all_locked(d, ttl, active_records(d));
+    pthread_mutex_unlock(&d->lock);
 }
 
 /* Answer a query: decide which of our records the question names.
@@ -534,8 +547,8 @@ static void handle_query(ohos_dnssd_t *d, const unsigned char *pkt, int len, int
             ? ((const struct sockaddr_in *) src)->sin_addr.s_addr : 0;
         int idx = iface_index_for_peer(d, fd, peer);
         if (idx >= 0) {
-            addr4 = d->addr4[idx];
-            fd = d->sock4[idx];
+            addr4 = d->ifaces[idx].addr;
+            fd = d->ifaces[idx].fd;
         }
         pthread_mutex_unlock(&d->lock);
     }
@@ -606,6 +619,10 @@ static void handle_query(ohos_dnssd_t *d, const unsigned char *pkt, int len, int
     int out_len = 0;
     int out2_len = 0;
     pthread_mutex_lock(&d->lock);
+    if (fd < 0 || !active_records(d)) {
+        pthread_mutex_unlock(&d->lock);
+        return;
+    }
     if (want_ap && !d->airplay_registered) {
         want_ap = 0;
     }
@@ -621,11 +638,6 @@ static void handle_query(ohos_dnssd_t *d, const unsigned char *pkt, int len, int
     } else {
         out_len = build_announce(d, out, family, want_ap, want_raop, want_host,
                                  MDNS_TTL_SERVICE, 0, addr4);
-    }
-    pthread_mutex_unlock(&d->lock);
-
-    if (fd < 0) {
-        return;
     }
     if (out_len > 12) {
         out[0] = pkt[0];
@@ -645,14 +657,76 @@ static void handle_query(ohos_dnssd_t *d, const unsigned char *pkt, int len, int
             send_packet(fd, family, out2, out2_len);
         }
     }
+    pthread_mutex_unlock(&d->lock);
 }
+
+/* Link/address removal can be shorter than the interface scan interval and
+ * the replacement Wi-Fi may assign exactly the same address. A kernel route
+ * notification retires that membership. Sandboxed runtimes can deny netlink;
+ * snapshot polling remains available there. */
+#ifdef __linux__
+static int watch_interfaces(void) {
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (fd < 0) return -1;
+    struct sockaddr_nl address = { .nl_family = AF_NETLINK,
+                                   .nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR };
+    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int read_link_events(ohos_dnssd_t *d, int fd) {
+    union { struct nlmsghdr align; unsigned char bytes[8192]; } buffer;
+    struct sockaddr_nl src = {0};
+    socklen_t size = sizeof(src);
+    int length = (int) recvfrom(fd, buffer.bytes, sizeof(buffer.bytes), MSG_DONTWAIT,
+                                (struct sockaddr *)&src, &size);
+    if (length < 0 && errno == ENOBUFS) {
+        for (int i = 0; i < d->n_ifaces; i++) d->ifaces[i].expired = 1;
+        return 1;
+    }
+    if (length <= 0 || src.nl_pid != 0) return 0;
+    int changed = 0;
+    for (struct nlmsghdr *msg = (struct nlmsghdr *)buffer.bytes; NLMSG_OK(msg, length);
+         msg = NLMSG_NEXT(msg, length)) {
+        unsigned index;
+        int lost;
+        if ((msg->nlmsg_type == RTM_NEWADDR || msg->nlmsg_type == RTM_DELADDR) &&
+            msg->nlmsg_len >= NLMSG_LENGTH(sizeof(struct ifaddrmsg))) {
+            const struct ifaddrmsg *addr = NLMSG_DATA(msg);
+            if (addr->ifa_family != AF_INET) continue;
+            index = addr->ifa_index;
+            lost = msg->nlmsg_type == RTM_DELADDR;
+        } else if ((msg->nlmsg_type == RTM_NEWLINK || msg->nlmsg_type == RTM_DELLINK) &&
+                   msg->nlmsg_len >= NLMSG_LENGTH(sizeof(struct ifinfomsg))) {
+            const struct ifinfomsg *link = NLMSG_DATA(msg);
+            index = (unsigned)link->ifi_index;
+            lost = msg->nlmsg_type == RTM_DELLINK || !(link->ifi_flags & IFF_UP) ||
+                   !(link->ifi_flags & IFF_RUNNING);
+        } else continue;
+        changed = 1;
+        if (lost) {
+            for (int i = 0; i < d->n_ifaces; i++) {
+                if (d->ifaces[i].index == index) d->ifaces[i].expired = 1;
+            }
+        }
+    }
+    return changed;
+}
+#endif
 
 static void *responder_thread(void *arg) {
     ohos_dnssd_t *d = (ohos_dnssd_t *) arg;
     long long last_announce = now_ms();
+    long long last_refresh = last_announce;
+#ifdef __linux__
+    int watch = watch_interfaces();
+#endif
 
     for (;;) {
-        struct pollfd fds[MDNS_MAX_IFACES + 1];
+        struct pollfd fds[MDNS_MAX_IFACES + 2];
         int nfds = 0;
         pthread_mutex_lock(&d->lock);
         if (d->stop_requested) {
@@ -660,8 +734,8 @@ static void *responder_thread(void *arg) {
             break;
         }
         for (int i = 0; i < d->n_ifaces; i++) {
-            if (d->sock4[i] >= 0) {
-                fds[nfds].fd = d->sock4[i];
+            if (d->ifaces[i].fd >= 0) {
+                fds[nfds].fd = d->ifaces[i].fd;
                 fds[nfds].events = POLLIN;
                 fds[nfds].revents = 0;
                 nfds++;
@@ -676,7 +750,21 @@ static void *responder_thread(void *arg) {
             nfds++;
         }
 
-        int ret = nfds > 0 ? poll(fds, (nfds_t) nfds, 120) : 120;
+        int count = nfds;
+        int network_event = 0;
+#ifdef __linux__
+        if (watch >= 0) fds[count++] = (struct pollfd){ .fd = watch, .events = POLLIN };
+#endif
+        int ret = poll(fds, (nfds_t) count, 120);
+#ifdef __linux__
+        if (ret > 0 && watch >= 0 && fds[nfds].revents) {
+            network_event = read_link_events(d, watch);
+            if (fds[nfds].revents & (POLLHUP | POLLNVAL)) {
+                close(watch);
+                watch = -1;
+            }
+        }
+#endif
         if (ret > 0) {
             for (int i = 0; i < nfds; i++) {
                 if ((fds[i].revents & POLLIN) == 0) {
@@ -702,12 +790,19 @@ static void *responder_thread(void *arg) {
         }
 
         long long now = now_ms();
+        if (network_event || now - last_refresh >= MDNS_REFRESH_MS || now < last_refresh) {
+            last_refresh = now;
+            if (refresh_interfaces(d)) last_announce = now;
+        }
         long long elapsed_ms = now - last_announce;
         if (elapsed_ms >= MDNS_ANNOUNCE_MS) {
             last_announce = now;
-            announce_all(d, MDNS_TTL_SERVICE, 0);
+            announce_all(d, MDNS_TTL_SERVICE);
         }
     }
+#ifdef __linux__
+    if (watch >= 0) close(watch);
+#endif
     return NULL;
 }
 
@@ -788,13 +883,13 @@ static int conflicting_service(const ohos_dnssd_t *d, const unsigned char *packe
     return 0;
 }
 
-static int claim_service_name(ohos_dnssd_t *d) {
+static int claim_service_name(ohos_dnssd_t *d, ohos_dnssd_t *owner) {
     struct pollfd sockets[MDNS_MAX_IFACES + 1];
     int families[MDNS_MAX_IFACES + 1];
     int count = 0;
     for (int i = 0; i < d->n_ifaces; i++) {
-        if (d->sock4[i] >= 0) {
-            sockets[count] = (struct pollfd) { .fd = d->sock4[i], .events = POLLIN };
+        if (d->ifaces[i].fd >= 0) {
+            sockets[count] = (struct pollfd) { .fd = d->ifaces[i].fd, .events = POLLIN };
             families[count++] = AF_INET;
         }
     }
@@ -802,7 +897,7 @@ static int claim_service_name(ohos_dnssd_t *d) {
         sockets[count] = (struct pollfd) { .fd = d->sock6, .events = POLLIN };
         families[count++] = AF_INET6;
     }
-    for (unsigned number = 1; number <= 32; number++) {
+    for (unsigned number = 1; number <= MDNS_NAME_CHOICES; number++) {
         set_candidate_names(d, number);
         unsigned char query[MDNS_PACKET_MAX];
         int length = build_probe(d, query);
@@ -811,6 +906,10 @@ static int claim_service_name(ohos_dnssd_t *d) {
         }
         int conflict = 0;
         for (int probe = 0; probe < 3 && !conflict; probe++) {
+            pthread_mutex_lock(&owner->lock);
+            int stopping = owner->stop_requested;
+            pthread_mutex_unlock(&owner->lock);
+            if (stopping) return -1;
             for (int i = 0; i < count; i++) {
                 send_packet(sockets[i].fd, families[i], query, length);
             }
@@ -838,58 +937,115 @@ static int claim_service_name(ohos_dnssd_t *d) {
     return -1;
 }
 
-static int start_responder(ohos_dnssd_t *d) {
-    if (d->running) {
-        return 0;
+static int find_iface(const mdns_iface4 *ifaces, int count, const mdns_iface4 *key) {
+    for (int i = 0; i < count; i++) {
+        if (!ifaces[i].expired && ifaces[i].addr == key->addr && ifaces[i].index == key->index &&
+            strcmp(ifaces[i].name, key->name) == 0) return i;
     }
-    int e4 = 0;
-    int e6 = 0;
-    int opened = 0;
+    return -1;
+}
+
+/* Called once before starting the worker, then exclusively by that worker.
+ * Stage new memberships privately while readers continue to see the last claim. */
+static int refresh_interfaces(ohos_dnssd_t *d) {
+    mdns_iface4 observed[MDNS_MAX_IFACES];
+    int count = enumerate_ifaces4(observed);
+    if (count < 0) {
+        if (d->n_ifaces && d->ifaces[0].name[0]) return 0;
+        /* Retain discovery on platforms where getifaddrs is unavailable. */
+        uint32_t addr = detect_local_ipv4();
+        count = addr ? 1 : 0;
+        observed[0] = (mdns_iface4){ .addr = addr, .mask = htonl(0xffffff00), .fd = -1 };
+    }
+
+    ohos_dnssd_t probe = {0};
+    int added = 0, changed = 0;
+    for (int i = 0; i < count; i++) {
+        mdns_iface4 link = observed[i];
+        int old = find_iface(d->ifaces, d->n_ifaces, &link);
+        if (old >= 0) {
+            link.fd = d->ifaces[old].fd;
+            if (link.mask != d->ifaces[old].mask) changed = 1;
+        } else {
+            link.fd = open_socket4(link.addr);
+            if (link.fd < 0) continue;  /* Retry just this interface on the next scan. */
+            added = 1;
+        }
+        probe.ifaces[probe.n_ifaces++] = link;
+    }
+    changed |= added || probe.n_ifaces != d->n_ifaces;
+    /* The IPv6 membership uses the default interface. Renew it when the LAN
+     * changes and retry failed joins; the advertised host endpoints are IPv4. */
+    probe.sock6 = d->sock6;
+    if (changed || probe.sock6 < 0) {
+        probe.sock6 = open_socket6();
+        if (probe.sock6 < 0) probe.sock6 = -1;
+    }
+    int new6 = probe.sock6 >= 0 && probe.sock6 != d->sock6;
+    if (!changed && !new6) return 0;
+
     pthread_mutex_lock(&d->lock);
-    for (int i = 0; i < MDNS_MAX_IFACES; i++) {
-        d->sock4[i] = -1;
-    }
-    d->n_ifaces = 0;
+    probe.pub = d->pub;
+    memcpy(probe.hardware_id, d->hardware_id, sizeof(probe.hardware_id));
+    probe.raop_registered = d->raop_registered;
+    probe.raop_port = d->raop_port;
+    probe.airplay_port = d->airplay_port;
     pthread_mutex_unlock(&d->lock);
 
-    if (enumerate_ifaces4(d) == 0) {
-        for (int i = 0; i < d->n_ifaces; i++) {
-            int fd = open_socket4(d->addr4[i]);
-            if (fd < 0) {
-                e4 = fd;
-                char msg[128];
-                snprintf(msg, sizeof(msg), "[net] mDNS socket if%d failed (%d)", i, fd);
-                cast_notify_log(LOGGER_WARNING, msg);
-                continue;
-            }
-            d->sock4[i] = fd;
-            opened++;
+    int claimed = 0;
+    if (added || new6) claimed = claim_service_name(&probe, d) == 0;
+    if (!claimed && (added || new6)) {
+        /* Keep previously claimed memberships that still exist. Failed
+         * candidates must never answer under an unclaimed service name. */
+        int kept = 0;
+        for (int i = 0; i < probe.n_ifaces; i++) {
+            if (find_iface(d->ifaces, d->n_ifaces, &probe.ifaces[i]) < 0) close(probe.ifaces[i].fd);
+            else probe.ifaces[kept++] = probe.ifaces[i];
         }
-    }
-    d->sock6 = open_socket6();
-    if (d->sock6 < 0) {
-        e6 = d->sock6;
-        d->sock6 = -1;
-    } else {
-        opened++;
-    }
-    if (opened == 0) {
-        return e4 ? e4 : e6;
+        probe.n_ifaces = kept;
+        if (new6) close(probe.sock6);
+        probe.sock6 = changed ? -1 : d->sock6;
     }
 
+    pthread_mutex_lock(&d->lock);
+    int renamed = claimed && probe.name_number != d->name_number;
+    for (int i = 0; i < d->n_ifaces; i++) {
+        mdns_iface4 *old = &d->ifaces[i];
+        int match = find_iface(probe.ifaces, probe.n_ifaces, old);
+        int removed = match < 0 || probe.ifaces[match].fd != old->fd;
+        if (removed || renamed) announce_on(d, old->fd, AF_INET, old->addr, 0, active_records(d));
+        if (removed) close(old->fd);
+    }
+    if (d->sock6 != probe.sock6 || renamed) announce_on(d, d->sock6, AF_INET6, 0, 0, active_records(d));
+    if (d->sock6 >= 0 && d->sock6 != probe.sock6) close(d->sock6);
+    d->sock6 = probe.sock6;
+    d->n_ifaces = probe.n_ifaces;
+    memcpy(d->ifaces, probe.ifaces, probe.n_ifaces * sizeof(mdns_iface4));
+    if (renamed) {
+        set_candidate_names(d, probe.name_number);
+        char *slot = d->published_names[d->name_number - 1];
+        if (!slot[0]) strcpy(slot, d->airplay_instance);
+    }
+    if (!d->stop_requested) announce_all_locked(d, MDNS_TTL_SERVICE, active_records(d));
+    pthread_mutex_unlock(&d->lock);
+    return 1;
+}
+
+static void close_memberships(ohos_dnssd_t *d) {
+    for (int i = 0; i < d->n_ifaces; i++) close(d->ifaces[i].fd);
+    d->n_ifaces = 0;
+    if (d->sock6 >= 0) close(d->sock6);
+    d->sock6 = -1;
+}
+
+static int start_responder(ohos_dnssd_t *d) {
+    if (d->running) return 0;
     d->stop_requested = 0;
-    if (claim_service_name(d) != 0 ||
-        pthread_create(&d->thread, NULL, responder_thread, d) != 0) {
-        for (int i = 0; i < d->n_ifaces; i++) {
-            if (d->sock4[i] >= 0) {
-                close(d->sock4[i]);
-                d->sock4[i] = -1;
-            }
-        }
-        if (d->sock6 >= 0) {
-            close(d->sock6);
-            d->sock6 = -1;
-        }
+    refresh_interfaces(d);
+    /* In airplane mode the listener and worker still start; the first usable
+     * LAN can be claimed without restarting AirPlay or its TCP listener. */
+    if (pthread_create(&d->thread, NULL, responder_thread, d) != 0) {
+        close_memberships(d);
         return -1;
     }
     d->running = 1;
@@ -897,31 +1053,15 @@ static int start_responder(ohos_dnssd_t *d) {
 }
 
 static void stop_responder(ohos_dnssd_t *d) {
-    int fd4[MDNS_MAX_IFACES];
-    int fd6;
-    int was_running;
     pthread_mutex_lock(&d->lock);
-    was_running = d->running;
+    int running = d->running;
     d->stop_requested = 1;
-    for (int i = 0; i < MDNS_MAX_IFACES; i++) {
-        fd4[i] = d->sock4[i];
-        d->sock4[i] = -1;
-    }
-    fd6 = d->sock6;
-    d->sock6 = -1;
+    pthread_mutex_unlock(&d->lock);
+    if (running) pthread_join(d->thread, NULL);
+    pthread_mutex_lock(&d->lock);
+    close_memberships(d);
     d->running = 0;
     pthread_mutex_unlock(&d->lock);
-    if (was_running) {
-        pthread_join(d->thread, NULL);
-    }
-    for (int i = 0; i < MDNS_MAX_IFACES; i++) {
-        if (fd4[i] >= 0) {
-            close(fd4[i]);
-        }
-    }
-    if (fd6 >= 0) {
-        close(fd6);
-    }
 }
 /* ---------------------------------------------------------- dnssd.h API */
 
@@ -939,9 +1079,6 @@ void *dnssd_private_init(dnssd_t *dnssd_public, int *error) {
         return NULL;
     }
     d->pub = dnssd_public;
-    for (int i = 0; i < MDNS_MAX_IFACES; i++) {
-        d->sock4[i] = -1;
-    }
     d->n_ifaces = 0;
     d->sock6 = -1;
     pthread_mutex_init(&d->lock, NULL);
@@ -956,6 +1093,7 @@ void *dnssd_private_init(dnssd_t *dnssd_public, int *error) {
         return NULL;
     }
     set_candidate_names(d, 1);
+    strcpy(d->published_names[0], d->airplay_instance);
     return (void *) d;
 }
 
@@ -1058,7 +1196,7 @@ int dnssd_register_raop(dnssd_t *dnssd_public, unsigned short port) {
     }
     int started = start_responder(d);
     if (started == 0) {
-        announce_all(d, MDNS_TTL_SERVICE, 0);
+        announce_all(d, MDNS_TTL_SERVICE);
     }
     return started;
 }
@@ -1080,49 +1218,32 @@ int dnssd_register_airplay(dnssd_t *dnssd_public, unsigned short port) {
     }
     int started = start_responder(d);
     if (started == 0) {
-        announce_all(d, MDNS_TTL_SERVICE, 0);
+        announce_all(d, MDNS_TTL_SERVICE);
     }
     return started;
 }
 
-void dnssd_unregister_raop(dnssd_t *dnssd_public) {
-    if (!dnssd_public || !dnssd_public->dnssd_private) {
-        return;
-    }
-    ohos_dnssd_t *d = (ohos_dnssd_t *) dnssd_public->dnssd_private;
+static void unregister_service(dnssd_t *service, unsigned record) {
+    if (!service || !service->dnssd_private) return;
+    ohos_dnssd_t *d = service->dnssd_private;
     pthread_mutex_lock(&d->lock);
-    int was = d->raop_registered;
-    pthread_mutex_unlock(&d->lock);
-    if (was) {
-        announce_all(d, 0, 1);   /* goodbye: TTL 0 */
+    unsigned before = active_records(d);
+    if (record == RECORD_RAOP) d->raop_registered = 0;
+    else d->airplay_registered = 0;
+    unsigned remaining = active_records(d);
+    if (before & record) {
+        announce_all_locked(d, 0, remaining ? record : record | RECORD_HOST);
     }
-    pthread_mutex_lock(&d->lock);
-    d->raop_registered = 0;
-    int remaining = d->airplay_registered;
     pthread_mutex_unlock(&d->lock);
-    if (!remaining) {
-        stop_responder(d);
-    }
+    if (!remaining) stop_responder(d);
 }
 
-void dnssd_unregister_airplay(dnssd_t *dnssd_public) {
-    if (!dnssd_public || !dnssd_public->dnssd_private) {
-        return;
-    }
-    ohos_dnssd_t *d = (ohos_dnssd_t *) dnssd_public->dnssd_private;
-    pthread_mutex_lock(&d->lock);
-    int was = d->airplay_registered;
-    pthread_mutex_unlock(&d->lock);
-    if (was) {
-        announce_all(d, 0, 1);
-    }
-    pthread_mutex_lock(&d->lock);
-    d->airplay_registered = 0;
-    int remaining = d->raop_registered;
-    pthread_mutex_unlock(&d->lock);
-    if (!remaining) {
-        stop_responder(d);
-    }
+void dnssd_unregister_raop(dnssd_t *service) {
+    unregister_service(service, RECORD_RAOP);
+}
+
+void dnssd_unregister_airplay(dnssd_t *service) {
+    unregister_service(service, RECORD_AIRPLAY);
 }
 
 const char *dnssd_get_raop_txt(dnssd_t *dnssd_public, int *length) {
@@ -1150,7 +1271,12 @@ const char *dnssd_get_name(dnssd_t *dnssd_public, int *length) {
         return NULL;
     }
     ohos_dnssd_t *d = (ohos_dnssd_t *) dnssd_public->dnssd_private;
-    const char *name = d ? d->airplay_instance : dnssd_public->name;
+    const char *name = dnssd_public->name;
+    if (d) {
+        pthread_mutex_lock(&d->lock);
+        name = d->published_names[d->name_number - 1];
+        pthread_mutex_unlock(&d->lock);
+    }
     if (length) *length = (int) strlen(name);
     return name;
 }
@@ -1301,7 +1427,11 @@ static int open_socket4(uint32_t iface_addr) {
     if (iface_addr) {
         struct in_addr iface;
         iface.s_addr = iface_addr;
-        setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &iface, sizeof(iface));
+        if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &iface, sizeof(iface)) != 0) {
+            int e = -errno;
+            close(fd);
+            return e;
+        }
     }
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -1370,7 +1500,7 @@ static void send_packet_to(int fd, int family, const unsigned char *pkt, int len
         return;
     }
     (void) family;
-    if (sendto(fd, pkt, (size_t) len, 0, to, tolen) < 0) {
+    if (sendto(fd, pkt, (size_t) len, MSG_DONTWAIT, to, tolen) < 0) {
         cast_notify_log(LOGGER_WARNING, "[net] unicast mDNS reply failed");
     }
 }
@@ -1389,7 +1519,7 @@ static void send_packet(int fd, int family, const unsigned char *pkt, int len) {
         to.sin_family = AF_INET;
         to.sin_port = htons(MDNS_PORT);
         inet_pton(AF_INET, MDNS_GROUP4, &to.sin_addr);
-        rc = (int) sendto(fd, pkt, (size_t) len, 0, (struct sockaddr *) &to, sizeof(to));
+        rc = (int) sendto(fd, pkt, (size_t) len, MSG_DONTWAIT, (struct sockaddr *) &to, sizeof(to));
         if (rc < 0) {
             cast_notify_log(LOGGER_WARNING, "[net] mDNS send failed");
         }
@@ -1399,7 +1529,7 @@ static void send_packet(int fd, int family, const unsigned char *pkt, int len) {
         to.sin6_family = AF_INET6;
         to.sin6_port = htons(MDNS_PORT);
         inet_pton(AF_INET6, MDNS_GROUP6, &to.sin6_addr);
-        sendto(fd, pkt, (size_t) len, 0, (struct sockaddr *) &to, sizeof(to));
+        sendto(fd, pkt, (size_t) len, MSG_DONTWAIT, (struct sockaddr *) &to, sizeof(to));
     }
 }
 
@@ -1436,60 +1566,29 @@ static int iface_usable(const char *name, unsigned int flags, uint32_t addr) {
 /* Enumerate every IPv4 interface the app may be discovered on. A phone can be a
  * hotspot and a Wi-Fi client on separate subnets at the same time;
  * picking just the default route left the hotspot side invisible to AirPlay senders. */
-static int enumerate_ifaces4(ohos_dnssd_t *d) {
+static int enumerate_ifaces4(mdns_iface4 *ifaces) {
     struct ifaddrs *list = NULL;
-    d->n_ifaces = 0;
-    if (getifaddrs(&list) != 0) {
-        list = NULL;
-    }
-    for (struct ifaddrs *ifa = list; ifa && d->n_ifaces < MDNS_MAX_IFACES; ifa = ifa->ifa_next) {
-        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) {
-            continue;
-        }
+    if (getifaddrs(&list) != 0) return -1;
+    int count = 0;
+    for (struct ifaddrs *ifa = list; ifa && count < MDNS_MAX_IFACES; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
         uint32_t addr = ((struct sockaddr_in *) ifa->ifa_addr)->sin_addr.s_addr;
-        if (!iface_usable(ifa->ifa_name, ifa->ifa_flags, addr)) {
-            continue;
-        }
-        int dup = 0;
-        for (int i = 0; i < d->n_ifaces; i++) {
-            if (d->addr4[i] == addr) {
-                dup = 1;
-                break;
-            }
-        }
-        if (dup) {
-            continue;
-        }
-        d->addr4[d->n_ifaces] = addr;
-        d->net4[d->n_ifaces].s_addr = addr;
-        if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET) {
-            d->mask4[d->n_ifaces] = ((struct sockaddr_in *) ifa->ifa_netmask)->sin_addr;
-        } else {
-            d->mask4[d->n_ifaces].s_addr = htonl(0xffffff00);
-        }
-        char buf[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &d->net4[d->n_ifaces], buf, sizeof(buf));
-        char msg[128];
-        snprintf(msg, sizeof(msg), "[net] mDNS on %s (%s)", ifa->ifa_name, buf);
-        cast_notify_log(LOGGER_INFO, msg);
-        d->n_ifaces++;
+        if (!iface_usable(ifa->ifa_name, ifa->ifa_flags, addr)) continue;
+#ifdef __linux__
+        /* A disconnected link can retain its IPv4 address and IFF_UP. Do not
+         * complete collision probing on it until multicast can reach a peer. */
+        if (!(ifa->ifa_flags & IFF_RUNNING)) continue;
+#endif
+        mdns_iface4 link = { .addr = addr, .mask = htonl(0xffffff00), .fd = -1 };
+        link.index = if_nametoindex(ifa->ifa_name);
+        snprintf(link.name, sizeof(link.name), "%s", ifa->ifa_name);
+        if (find_iface(ifaces, count, &link) >= 0) continue;
+        if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET)
+            link.mask = ((struct sockaddr_in *) ifa->ifa_netmask)->sin_addr.s_addr;
+        ifaces[count++] = link;
     }
-    if (list) {
-        freeifaddrs(list);
-    }
-    if (d->n_ifaces == 0) {
-        /* fall back to the old default-route probe so we degrade instead of dying */
-        uint32_t addr = detect_local_ipv4();
-        if (addr) {
-            d->addr4[0] = addr;
-            d->net4[0].s_addr = addr;
-            d->mask4[0].s_addr = htonl(0xffffff00);
-            d->n_ifaces = 1;
-            cast_notify_log(LOGGER_WARNING,
-                            "[net] no usable iface, using default route");
-        }
-    }
-    return d->n_ifaces > 0 ? 0 : -1;
+    if (list) freeifaddrs(list);
+    return count;
 }
 
 /* A unicast question can arrive on any socket bound to INADDR_ANY.
@@ -1499,12 +1598,12 @@ static int iface_index_for_peer(const ohos_dnssd_t *d, int fd, uint32_t peer) {
     int best = -1;
     uint32_t best_mask = 0;
     for (int i = 0; i < d->n_ifaces; i++) {
-        if (d->sock4[i] < 0) continue;
-        if (d->sock4[i] == fd) fallback = i;
-        uint32_t mask = d->mask4[i].s_addr;
-        if (peer && (peer & mask) == (d->addr4[i] & mask) &&
+        if (d->ifaces[i].fd < 0) continue;
+        if (d->ifaces[i].fd == fd) fallback = i;
+        uint32_t mask = d->ifaces[i].mask;
+        if (peer && (peer & mask) == (d->ifaces[i].addr & mask) &&
             (best < 0 || ntohl(mask) > best_mask ||
-             (ntohl(mask) == best_mask && d->sock4[i] == fd))) {
+             (ntohl(mask) == best_mask && d->ifaces[i].fd == fd))) {
             best = i;
             best_mask = ntohl(mask);
         }
