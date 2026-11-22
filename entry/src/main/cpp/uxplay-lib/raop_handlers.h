@@ -139,8 +139,9 @@ raop_handler_info(raop_conn_t *conn,
     plist_t name_node = plist_new_string(name);
     plist_dict_set_item(res_node, "name", name_node);
 
-    plist_t pi_node = plist_new_string(AIRPLAY_PI);
-    plist_dict_set_item(res_node, "pi", pi_node);
+    if (raop->dnssd->pairing_id[0]) {
+        plist_dict_set_item(res_node, "pi", plist_new_string(raop->dnssd->pairing_id));
+    }
 
     plist_t vv_node = plist_new_uint(strtol(AIRPLAY_VV, NULL, 10));
     plist_dict_set_item(res_node, "vv", vv_node);
@@ -271,28 +272,49 @@ raop_handler_info(raop_conn_t *conn,
 }
 
 static void
-raop_handler_pairpinstart(raop_conn_t *conn,
-                          http_request_t *request, http_response_t *response,
+clear_pending_pin(raop_t *raop) {
+    raop->nonce[0] = 0;
+    raop->auth_fail_count = 0;
+    raop->pin_deadline = 0;
+    raop->pending_pin = 0;
+    raop->pin_peer_len = 0;
+    raop->pin_owner = NULL;
+    if (raop->callbacks.display_pin) raop->callbacks.display_pin(raop->callbacks.cls, "");
+}
+
+static bool
+pin_peer_matches(raop_conn_t *conn) {
+    raop_t *raop = conn->raop;
+    return conn->remotelen > 0 && raop->pin_peer_len == conn->remotelen &&
+           conn->zone_id == raop->pin_zone && !memcmp(raop->pin_peer, conn->remote, conn->remotelen);
+}
+
+static void
+raop_handler_pairpinstart(raop_conn_t *conn, http_request_t *request, http_response_t *response,
                           char **response_data, int *response_datalen) {
     raop_t *raop = conn->raop;
-    logger_log(raop->logger, LOGGER_INFO, "client sent PAIR-PIN-START request");
-    int pin_4 = 0;
-    if (raop->pin > 9999) {
-        pin_4 = raop->pin % 10000;
-    } else {
-        pin_4 = random_pin();
-        if (pin_4 < 0) {
-            logger_log(raop->logger, LOGGER_ERR, "Failed to generate random pin");
-        } else {
-            raop->pin = (unsigned short) pin_4 % 10000;
-        }
+    uint64_t now = pin_monotonic_seconds();
+    if (raop->pin_deadline > now) {
+        if (!pin_peer_matches(conn) || raop->pin_owner)
+            http_response_init(response, "RTSP/1.0", 409, "Pairing in progress");
+        return;
     }
-    char pin[6] = { '\0' };
-    snprintf(pin, 5, "%04u", pin_4);
-    if (raop->callbacks.display_pin) {
-         raop->callbacks.display_pin(raop->callbacks.cls, pin);
+    if (raop->pin_deadline) clear_pending_pin(raop);
+    int pin = raop->pin > 9999 ? raop->pin % 10000 : random_pin();
+    if (pin < 0 || now == UINT64_MAX || conn->remotelen <= 0 ||
+        conn->remotelen > (int)sizeof(raop->pin_peer) || !raop->callbacks.display_pin) {
+        http_response_init(response, "RTSP/1.0", 503, "Pairing unavailable");
+        return;
     }
-    logger_log(raop->logger, LOGGER_INFO, "*** CLIENT MUST NOW ENTER PIN = \"%s\" AS AIRPLAY PASSWORD", pin);
+    // Apple may close this TCP connection before submitting the PIN on a new one.
+    memcpy(raop->pin_peer, conn->remote, conn->remotelen);
+    raop->pin_peer_len = conn->remotelen;
+    raop->pin_zone = conn->zone_id;
+    raop->pending_pin = pin;
+    raop->pin_deadline = now + PIN_LIFETIME_SECONDS;
+    char digits[5];
+    snprintf(digits, sizeof(digits), "%04u", (unsigned)pin);
+    raop->callbacks.display_pin(raop->callbacks.cls, digits);
 }
 
 static void
@@ -300,7 +322,9 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
                            http_request_t *request, http_response_t *response,
                            char **response_data, int *response_datalen) {
     raop_t *raop = conn->raop;
-    const char *request_data = NULL;;
+    if (!pin_peer_matches(conn) || pin_monotonic_seconds() >= raop->pin_deadline ||
+        (raop->pin_owner && raop->pin_owner != conn)) goto authentication_failed;
+    const char *request_data = NULL;
     int request_datalen = 0;
     bool data_is_plist = false;
     bool logger_debug = (logger_get_level(raop->logger) >= LOGGER_DEBUG);
@@ -338,20 +362,18 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         char *method = NULL;
         char *user = NULL;
         plist_get_string_val(req_method_node, &method);
-        if (strncmp(method, "pin", strlen (method))) {
+        if (!method || strcmp(method, "pin") || raop->pin_owner) {
             logger_log(raop->logger, LOGGER_ERR, "error, required method is \"pin\", client requested \"%s\"", method);
             free (method);
             plist_free (req_root_node);
-            return;
+            goto authentication_failed;
         }
         plist_mem_free(method);
         method = NULL;
         plist_get_string_val(req_user_node, &user);
         logger_log(raop->logger, LOGGER_INFO, "pair-setup-pin:  device_id = %s", user);
-        snprintf(pin, 6, "%04u", raop->pin % 10000);
-        if (raop->pin < 10000) {
-            raop->pin = 0;
-        }
+        raop->pin_owner = conn;
+        snprintf(pin, sizeof(pin), "%04u", (unsigned)raop->pending_pin);
         int ret = srp_new_user(conn->session, raop->pairing, (const char *) user,
                                (const char *) pin, &salt, &len_salt, &pk, &len_pk);
         plist_mem_free(user);
@@ -386,7 +408,8 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
             free (str);
         }
         int ret = -1;
-        if (client_proof_len == SRP_PROOF_SIZE) {
+        if (raop->pin_owner == conn && client_proof_len == SRP_PROOF_SIZE &&
+            client_pk_len > 0 && client_pk_len <= SRP_PK_SIZE) {
             memcpy(proof, client_proof, sizeof(proof));
             ret = srp_validate_proof(conn->session, raop->pairing, (const unsigned char *) client_pk,
                                      (int) client_pk_len, proof, (int) sizeof(proof));
@@ -430,7 +453,8 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
             logger_log(raop->logger, LOGGER_DEBUG, "client_authtag  %d:\n%s\n", (int) client_authtag_len, str);
             free (str);
         }
-        if (client_epk_len == ED25519_KEY_SIZE && client_authtag_len == GCM_AUTHTAG_SIZE) { 
+        if (raop->pin_owner == conn && client_epk_len == ED25519_KEY_SIZE &&
+            client_authtag_len == GCM_AUTHTAG_SIZE) { 
             memcpy(epk, client_epk, ED25519_KEY_SIZE);
             memcpy(authtag, client_authtag, GCM_AUTHTAG_SIZE);
             ret = srp_confirm_pair_setup(conn->session, raop->pairing, epk, authtag);
@@ -444,6 +468,14 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         } else {
             logger_log(raop->logger, LOGGER_DEBUG, "pair-pin-setup success\n");
         }
+        if (raop->pin_mode == ACCESS_PAIRED) {
+            char *key = pairing_session_client_key(conn->session);
+            bool saved = key && raop->callbacks.register_client &&
+                         raop->callbacks.register_client(raop->callbacks.cls, key);
+            free(key);
+            if (!saved) goto authentication_failed;
+        }
+        clear_pending_pin(raop);
         pairing_session_set_setup_status(conn->session);
         plist_t res_root_node = plist_new_dict();
         plist_t res_epk_node = plist_new_data((const char *) epk, 32);
@@ -455,7 +487,10 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
         http_response_add_header(response, "Content-Type", "application/x-apple-binary-plist");
         return;
     }
+    plist_free(req_root_node);
  authentication_failed:;
+    if (raop->pin_owner == conn) clear_pending_pin(raop);
+    http_response_set_disconnect(response, 1);
     http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
 }
 
@@ -493,55 +528,32 @@ raop_handler_pairverify(raop_conn_t *conn,
                         char **response_data, int *response_datalen)
 {
     raop_t *raop = conn->raop;
-    bool register_check = false;  
-    if (pairing_session_check_handshake_status(conn->session)) {
-        if (raop->use_pin) {
-            pairing_session_set_setup_status(conn->session);
-            register_check = true;
-        } else {
-            return;
-        }
-    }
     unsigned char public_key[X25519_KEY_SIZE];
     unsigned char signature[PAIRING_SIG_SIZE];
     const unsigned char *data = NULL;
     int datalen = 0;
 
     data = (unsigned char *) http_request_get_data(request, &datalen);
-    if (datalen < 4) {
-        logger_log(raop->logger, LOGGER_ERR, "Invalid pair-verify data");
-        return;
-    }
+    if (!data || datalen < 4) goto authentication_failed;
     switch (data[0]) {
     case 1:
-        if (datalen != 4 + X25519_KEY_SIZE + ED25519_KEY_SIZE) {
-            logger_log(raop->logger, LOGGER_ERR, "Invalid pair-verify data");
-            return;
+        conn->pin_key_checked = false;
+        if (datalen != 4 + X25519_KEY_SIZE + ED25519_KEY_SIZE) goto authentication_failed;
+        if (raop->pin_mode == ACCESS_PAIRED) {
+            char *encoded = NULL;
+            ed25519_pk_to_base64(data + 4 + X25519_KEY_SIZE, &encoded);
+            bool trusted = encoded && raop->callbacks.check_register &&
+                           raop->callbacks.check_register(raop->callbacks.cls, encoded);
+            free(encoded);
+            if (!trusted) goto authentication_failed;
+            conn->pin_key_checked = true;
+            if (pairing_session_check_handshake_status(conn->session))
+                pairing_session_set_setup_status(conn->session);
         }
-        /* We can fall through these errors, the result will just be garbage... */
-        if (pairing_session_handshake(conn->session, data + 4, data + 4 + X25519_KEY_SIZE)) {
-            logger_log(raop->logger, LOGGER_ERR, "Error initializing pair-verify handshake");
-        }
-        if (pairing_session_get_public_key(conn->session, public_key)) {
-            logger_log(raop->logger, LOGGER_ERR, "Error getting ECDH public key");
-        }
-        if (pairing_session_get_signature(conn->session, signature)) {
-            logger_log(raop->logger, LOGGER_ERR, "Error getting ED25519 signature");
-        }
-        if (register_check) {
-            bool registered_client = true;
-            if (raop->callbacks.check_register) {
-                const unsigned char *pk = data + 4 + X25519_KEY_SIZE;
-                char *pk64 = NULL;
-                ed25519_pk_to_base64(pk, &pk64);
-                registered_client = raop->callbacks.check_register(raop->callbacks.cls, pk64);
-                free (pk64);
-            }
-
-            if (!registered_client) {
-                return;
-            }
-        }
+        if (pairing_session_check_handshake_status(conn->session) ||
+            pairing_session_handshake(conn->session, data + 4, data + 4 + X25519_KEY_SIZE) ||
+            pairing_session_get_public_key(conn->session, public_key) ||
+            pairing_session_get_signature(conn->session, signature)) goto authentication_failed;
         *response_data = calloc(1, sizeof(public_key) + sizeof(signature));
         if (*response_data) {
             http_response_add_header(response, "Content-Type", "application/octet-stream");
@@ -552,20 +564,20 @@ raop_handler_pairverify(raop_conn_t *conn,
         break;
     case 0:
         logger_log(raop->logger, LOGGER_DEBUG, "2nd pair-verify step: checking signature");
-        if (datalen != 4 + PAIRING_SIG_SIZE) {
-            logger_log(raop->logger, LOGGER_ERR, "Invalid pair-verify data");
-            return;
-        }
-
-        if (pairing_session_finish(conn->session, data + 4)) {
-            logger_log(raop->logger, LOGGER_ERR, "Incorrect pair-verify signature");
-            http_response_set_disconnect(response, 1);
-            return;
-        }
+        if (datalen != 4 + PAIRING_SIG_SIZE || ((raop->pin_mode == ACCESS_PAIRED) && !conn->pin_key_checked) ||
+            pairing_session_finish(conn->session, data + 4)) goto authentication_failed;
+        conn->pin_verified = conn->pin_key_checked;
         logger_log(raop->logger, LOGGER_DEBUG, "pair-verify: signature is verified");	    
         http_response_add_header(response, "Content-Type", "application/octet-stream");
         break;
+    default:
+        goto authentication_failed;
     }
+    return;
+ authentication_failed:;
+    conn->pin_key_checked = conn->pin_verified = false;
+    http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
+    http_response_set_disconnect(response, 1);
 }
 
 static void
@@ -620,123 +632,58 @@ raop_handler_options(raop_conn_t *conn,
     http_response_add_header(response, "Public", "SETUP, RECORD, FLUSH, TEARDOWN, OPTIONS, GET_PARAMETER, SET_PARAMETER");
 }
 	
+// RTSP Digest without a qop challenge is the native UxPlay -pw exchange.
 static bool
-raop_handler_authorize(raop_conn_t *conn, http_request_t *request,
-                       http_response_t *response, const char *deviceID)
-{
+authorize_session_code(raop_conn_t *conn, http_request_t *request, http_response_t *response) {
     raop_t *raop = conn->raop;
-    if (!deviceID) {
-        deviceID = "";
+    uint64_t now = pin_monotonic_seconds();
+    bool current = raop->pin_deadline > now;
+    if (current && !pin_peer_matches(conn) && raop->pin_owner) {
+        http_response_init(response, "RTSP/1.0", 409, "Pairing in progress");
+        return false;
     }
-
-    /* RFC2617 Digest authentication (md5 hash) of uxplay client-access password, if set */
-    if (!conn->authenticated && raop->callbacks.passwd) {
-        size_t pin_len = 4;
-        const char *authorization = NULL;
-        authorization = http_request_get_header(request, "Authorization");
-        if (!authorization) {
-            // if random_pw is set, but client has changed, unset it 
-            if (raop->random_pw && strncmp(raop->random_pw + pin_len + 1,  deviceID, 17)) {
-                free(raop->random_pw);
-                raop->random_pw = NULL;
-            }
+    const char *auth = http_request_get_header(request, "Authorization");
+    if (current && pin_peer_matches(conn) && auth) {
+        char digits[5];
+        snprintf(digits, sizeof(digits), "%04u", (unsigned)raop->pending_pin);
+        if (pairing_digest_verify(http_request_get_method(request), http_request_get_url(request),
+                                  auth, raop->nonce, digits)) {
+            conn->authenticated = true;
+            clear_pending_pin(raop);
+            return true;
         }
-        int len = 0;
-        const char *password = raop->callbacks.passwd(raop->callbacks.cls, &len);
-        // len = -1 means use a random password for this connection; len = 0 means no password
-        if (len == -1 && raop->random_pw && raop->auth_fail_count >= MAX_PW_ATTEMPTS) {
-            // change random_pw after MAX_PW_ATTEMPTS  failed authentication attempts
-            logger_log(raop->logger, LOGGER_INFO, "Too many authentication failures: generate new random password");
-            free(raop->random_pw);
-            raop->random_pw = NULL;
-        }
-        if (len == -1 && !raop->random_pw) {
-            // get and store 4 random digits
-            int pin_4  = random_pin();
-            if (pin_4 < 0) {
-                logger_log(raop->logger, LOGGER_ERR, "Failed to generate random pin");
-                pin_4 = 1234;
-            }
-            if ((raop->random_pw =  (char *) calloc(pin_len + 1 + 18, sizeof(char)))) {
-                char *pin = raop->random_pw;
-                snprintf(pin, pin_len + 1, "%04u", pin_4 % 10000);
-                pin[pin_len] = '\0';
-                snprintf(pin + pin_len + 1, 18, "%s", deviceID);
-            } else {
-                logger_log(raop->logger, LOGGER_ERR, "Failed to allocate raop->random_pw");
-            }
-            raop->auth_fail_count = 0;
-        }
-        if (len == -1 && !authorization && raop->random_pw) {
-            if (raop->callbacks.display_pin) {
-                raop->callbacks.display_pin(raop->callbacks.cls, raop->random_pw);
-            }
-            logger_log(raop->logger, LOGGER_INFO, "*** CLIENT MUST NOW ENTER PIN = \"%s\" AS AIRPLAY PASSWORD", raop->random_pw);
-            raop->auth_fail_count++;
-        }
-        if (len && !conn->authenticated) {
-            if (len == -1) {
-                password = (const char *) raop->random_pw;
-            }
-            char nonce_string[33] = { '\0' };
-            //bool stale = false;  //not implemented
-            if (len && authorization) {
-                const char *nonce = strstr(authorization, "nonce=\"");
-                nonce = nonce ? nonce + strlen("nonce=\"") : NULL;
-                if (nonce) {
-                    const char *end = strchr(nonce, '\"');
-                    if (end && end == nonce + 32) {
-                        strncpy(nonce_string, nonce, 32);
-                    }
-                }
-                const char *method = http_request_get_method(request);
-                conn->authenticated = pairing_digest_verify(method, authorization, password);
-                if (!conn->authenticated) {
-                    // if random_pw is used, the auth_fail_count will be the number of times it is displayed after creation
-                    if (len != -1) {
-                        raop->auth_fail_count++;
-                    }
-                    logger_log(raop->logger, LOGGER_INFO, "*** authentication failure: count = %u", raop->auth_fail_count);
-                }
-                if (conn->authenticated) {
-                    //printf("initial authenticatication OK\n");
-                    conn->authenticated = conn->authenticated && !strcmp(nonce_string, raop->nonce);
-                    if (!conn->authenticated) {
-                        logger_log(raop->logger, LOGGER_INFO, "authentication rejected (nonce mismatch) %s %s",
-                                   nonce_string, raop->nonce);
-                    }			
-                }
-                if (conn->authenticated && raop->random_pw) {
-                    free (raop->random_pw);
-                    raop->random_pw = NULL;
-                }
-                if (raop->nonce) {
-                    free(raop->nonce);
-                    raop->nonce = NULL;
-                }
-                logger_log(raop->logger, LOGGER_INFO, "Client authentication %s", (conn->authenticated ? "success" : "failure"));
-            }
-            if (!conn->authenticated) {
-                /* create a nonce */
-                const char *url = http_request_get_url(request);
-                unsigned char nonce[16] = { '\0' };
-                int len = 16;
-                uint64_t now = raop_ntp_get_local_time();
-                pairing_session_make_nonce(conn->session, &now, url, nonce, len);
-                if (raop->nonce) {
-                     free(raop->nonce);
-                }
-                raop->nonce = utils_hex_to_string(nonce, len);
-                char response_text[80] = "Digest realm=\"raop\", nonce=\"";
-                strncat(response_text, raop->nonce, 80 - strlen(response_text) - 1);
-                strncat(response_text, "\"", 80 - strlen(response_text) - 1);
-                http_response_init(response, "RTSP/1.0", 401, "Unauthorized");
-                http_response_add_header(response, "WWW-Authenticate", response_text);
-                return false;
-            }
-        }
+        ++raop->auth_fail_count;
     }
-    return true;
+    if (!current || !pin_peer_matches(conn) || raop->auth_fail_count >= MAX_PW_ATTEMPTS) {
+        if (raop->pin_deadline) clear_pending_pin(raop);
+        unsigned char nonce[16];
+        int code;
+        do {
+            code = random_pin();
+        } while (code >= 0 && code == raop->last_session_code);
+        if (code < 0 || now == UINT64_MAX || !raop->callbacks.display_pin ||
+            conn->remotelen <= 0 || conn->remotelen > (int)sizeof(raop->pin_peer) ||
+            get_random_bytes(nonce, sizeof(nonce)) != 1) {
+            http_response_init(response, "RTSP/1.0", 503, "Pairing unavailable");
+            return false;
+        }
+        for (size_t i = 0; i < sizeof(nonce); ++i)
+            snprintf(raop->nonce + 2*i, 3, "%02x", nonce[i]);
+        raop->last_session_code = raop->pending_pin = code;
+        raop->pin_deadline = now + PIN_LIFETIME_SECONDS;
+        raop->pin_peer_len = conn->remotelen;
+        raop->pin_zone = conn->zone_id;
+        memcpy(raop->pin_peer, conn->remote, conn->remotelen);
+        char digits[5];
+        snprintf(digits, sizeof(digits), "%04u", (unsigned)code);
+        raop->callbacks.display_pin(raop->callbacks.cls, digits);
+    }
+    raop->pin_owner = conn;
+    char challenge[80];
+    snprintf(challenge, sizeof(challenge), "Digest realm=\"raop\", nonce=\"%s\"", raop->nonce);
+    http_response_init(response, "RTSP/1.0", 401, "Unauthorized");
+    http_response_add_header(response, "WWW-Authenticate", challenge);
+    return false;
 }
 
 #define AES_IV_SIZE 16
@@ -792,12 +739,6 @@ raop_handler_setup(raop_conn_t *conn,
         plist_t req_deviceid_node = plist_dict_get_item(req_root_node, "deviceID");
         plist_get_string_val(req_deviceid_node, &deviceID);  
 
-        if (!raop_handler_authorize(conn, request, response, deviceID)) {
-            plist_free(req_root_node);
-            plist_free(res_root_node);
-            plist_mem_free(deviceID);
-            return;
-        }
         char *model = NULL;
         char *name = NULL;
         bool admit_client = true;
@@ -807,15 +748,6 @@ raop_handler_setup(raop_conn_t *conn,
         plist_get_string_val(req_name_node, &name);  
         if (raop->callbacks.report_client_request) {
             raop->callbacks.report_client_request(raop->callbacks.cls, deviceID, model, name, &admit_client);
-        }
-        if (admit_client && deviceID && name && raop->callbacks.register_client) {
-            char *client_device_id = NULL;
-            char *client_pk = NULL;   /* encoded as null-terminated  base64 string, must be freed*/
-            get_pairing_session_client_data(conn->session, &client_device_id, &client_pk);
-            if (client_pk && !strcmp(deviceID, client_device_id)) { 
-                raop->callbacks.register_client(raop->callbacks.cls, client_device_id, client_pk, name); 
-                free (client_pk);
-            }
         }
         plist_mem_free(deviceID);
         deviceID = NULL;
@@ -1367,6 +1299,11 @@ raop_handler_teardown(raop_conn_t *conn,
             raop_rtp_mirror_stop(conn->raop_rtp_mirror);
         }
     } else {
+        /* A full TEARDOWN ends the grant even if the sender keeps TCP open. */
+        if (raop->pin_mode == ACCESS_SESSION_CODE) {
+            conn->authenticated = false;
+            http_response_set_disconnect(response, 1);
+        }
         /* Destroy our sessions */
         if (conn->raop_rtp) {
             raop_rtp_destroy(conn->raop_rtp);

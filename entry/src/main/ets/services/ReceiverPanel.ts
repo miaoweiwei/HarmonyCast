@@ -7,6 +7,16 @@ export function sessionPhase(previous: string, connections: number,
   return mirroring ? "MIRRORING" : "CONNECTED";
 }
 
+// State values are supplied by the native DNS-SD responder.
+export function discoveryStatus(state: number): string {
+  switch (state) {
+    case 1: return "离线，等待局域网";
+    case 2: return "正在发布 AirPlay 服务";
+    case 3: return "正在广播，等待连接";
+    default: return "正在检查广播状态";
+  }
+}
+
 export function serviceText(phase: string, name: string, homePane: boolean): string {
   if (phase === "STOPPED" || name.length === 0) return "";
   const title = "AirPlay 名称：" + name;
@@ -17,4 +27,10 @@ export function serviceText(phase: string, name: string, homePane: boolean): str
 
 export function panelVisible(requested: boolean, phase: string): boolean {
   return requested || phase !== "MIRRORING";
+}
+
+export function pairingModeFromSetting(value: number | boolean): number {
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (value !== 0 && value !== 1 && value !== 2) throw new Error("配对设置无效");
+  return value;
 }

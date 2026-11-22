@@ -1,0 +1,65 @@
+{
+  "app": {
+    "bundleName": "com.miaoweiwei.flowcast",
+    "vendor": "miaoweiwei",
+    "version": {
+      "code": 2,
+      "name": "0.0.2"
+    },
+    "apiVersion": {
+      "compatible": 8,
+      "target": 8,
+      "releaseType": "Release"
+    }
+  },
+  "deviceConfig": {},
+  "module": {
+    "package": "com.miaoweiwei.flowcast",
+    "name": ".MyApplication",
+    "mainAbility": ".MainAbility",
+    "deviceType": [
+      "tv"
+    ],
+    "distro": {
+      "deliveryWithInstall": true,
+      "moduleName": "entry",
+      "moduleType": "entry",
+      "installationFree": false
+    },
+    "abilities": [
+      {
+        "name": ".MainAbility",
+        "label": "$string:app_name",
+        "icon": "$media:icon",
+        "type": "page",
+        "launchType": "standard",
+        "visible": true,
+        "skills": [
+          {
+            "actions": [
+              "action.system.home"
+            ],
+            "entities": [
+              "entity.system.home"
+            ]
+          }
+        ],
+        "srcPath": "MainAbility",
+        "srcLanguage": "js"
+      }
+    ],
+    "js": [
+      {
+        "name": ".MainAbility",
+        "pages": [
+          "pages/index/index"
+        ]
+      }
+    ],
+    "reqPermissions": [
+      {
+        "name": "ohos.permission.INTERNET"
+      }
+    ]
+  }
+}

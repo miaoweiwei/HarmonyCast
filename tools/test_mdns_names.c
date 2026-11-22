@@ -10,7 +10,42 @@ void cast_notify_log(int level, const char *message) {
     (void)message;
 }
 
+static void read_pairing_id(ohos_dnssd_t *service, char out[37]) {
+    assert(build_airplay_txt(service) == 0);
+    for (int i = 0; i < service->airplay_txt_len;) {
+        unsigned int length = service->airplay_txt[i++];
+        assert(i + length <= service->airplay_txt_len);
+        if (length == 39 && !memcmp(service->airplay_txt + i, "pi=", 3)) {
+            memcpy(out, service->airplay_txt + i + 3, 36);
+            out[36] = 0;
+            return;
+        }
+        i += length;
+    }
+    assert(0 && "AirPlay pairing identifier missing");
+}
+
+static void test_pairing_ids(void) {
+    char address[] = {2, 3, 4, 5, 6, 7};
+    dnssd_t receiver = {.hw_addr = address, .hw_addr_len = 6};
+    ohos_dnssd_t service = {.pub = &receiver};
+    char first[37], second[37], repeated[37];
+    char key1[] = "8899aabbccddeeff112233445566778800112233445566778899aabbccddeeff";
+    char key2[] = "8899aabbccddeeff112233445566778800112233445566778899aabbccddeefe";
+    dnssd_set_pk(&receiver, key1);
+    read_pairing_id(&service, first);
+    assert(first[8] == '-' && first[13] == '-' && first[18] == '-' && first[23] == '-');
+    assert(first[14] == '8' && strchr("89ab", first[19]));
+    dnssd_set_pk(&receiver, key2);
+    read_pairing_id(&service, second);
+    assert(strcmp(first, second) != 0 && "two receivers must not advertise the same pairing identity");
+    dnssd_set_pk(&receiver, key1);
+    read_pairing_id(&service, repeated);
+    assert(!strcmp(first, repeated));
+}
+
 int main(void) {
+    test_pairing_ids();
     const unsigned int flags = IFF_UP | IFF_MULTICAST;
     assert(iface_usable("wlan0", flags, inet_addr("192.0.2.57")));
     assert(!iface_usable("ancowlan0", flags, inet_addr("198.51.100.1")));

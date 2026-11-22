@@ -1,5 +1,5 @@
 // DevEco preview only. No sockets, native decoding, or real device state.
-import type { CastStartConfig, CastStats, CastCallbacks } from '../main/cpp/types/libentry';
+import type { CastStartConfig, CastStats, CastCallbacks, DiscoverySnapshot } from '../main/cpp/types/libentry';
 
 let running: boolean = false;
 let width: number = 1920;
@@ -25,6 +25,8 @@ const NativeMock: Record<string, Object> = {
   'setSurface': (_surfaceId: number): number => 0,
   'setCallbacks': (value: CastCallbacks): void => { callbacks = value; },
   'getServiceName': (): string => 'HarmonyCast（预览模拟）',
+  'getDiscovery': (): DiscoverySnapshot => ({ state: 1, advertisedName: '' }),
+  'getPairingPin': (): string => '',
   'getHttpPort': (): number => 0,
   'getStats': (): CastStats => ({
     nativeReady: false, nativeBusy: false, nativeStatus: 0, nativeRequestId: 0,

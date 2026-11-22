@@ -41,6 +41,7 @@ typedef struct dnssd_s {
     int hw_addr_len;
 
     char *pk;
+    char pairing_id[37];
 
     uint32_t features1;
     uint32_t features2;
@@ -69,6 +70,9 @@ DNSSD_API void dnssd_unregister_airplay(dnssd_t *dnssd);
 DNSSD_API const char *dnssd_get_raop_txt(dnssd_t *dnssd, int *length);
 DNSSD_API const char *dnssd_get_airplay_txt(dnssd_t *dnssd, int *length);
 DNSSD_API const char *dnssd_get_name(dnssd_t *dnssd, int *length);
+/* HarmonyOS responder. Values are also sent over the Vision 5 stats bridge. */
+enum { DNSSD_UNKNOWN = 0, DNSSD_OFFLINE = 1, DNSSD_PUBLISHING = 2, DNSSD_ADVERTISED = 3 };
+DNSSD_API int dnssd_get_discovery(dnssd_t *dnssd, const char **advertised_name);
 DNSSD_API const char *dnssd_get_hw_addr(dnssd_t *dnssd, int *length);
 DNSSD_API void dnssd_set_airplay_features(dnssd_t *dnssd, int bit, int val);
 DNSSD_API uint64_t dnssd_get_airplay_features(dnssd_t *dnssd);

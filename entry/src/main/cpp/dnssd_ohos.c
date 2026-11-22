@@ -40,6 +40,7 @@
 #include <linux/rtnetlink.h>
 #endif
 
+#include "uxplay-lib/dnssd_identity.h"
 #include "dnssd.h"
 #include "dnssdint.h"
 #include "global.h"
@@ -71,6 +72,7 @@ typedef struct {
     char name[IFNAMSIZ];
     unsigned index;
     int expired;
+    int advertised;
     uint32_t addr;
     uint32_t mask;
     int fd;
@@ -105,6 +107,7 @@ typedef struct ohos_dnssd_s {
      * published a slot stays immutable until the receiver is destroyed. */
     char published_names[MDNS_NAME_CHOICES][64];
     int n_ifaces;
+    int lan_present;
     int sock6;
     int running;
     int stop_requested;
@@ -119,7 +122,7 @@ static int open_socket6(void);
 static int enumerate_ifaces4(mdns_iface4 *ifaces);
 static int refresh_interfaces(ohos_dnssd_t *d);
 static int iface_index_for_peer(const ohos_dnssd_t *d, int fd, uint32_t peer);
-static void send_packet(int fd, int family, const unsigned char *pkt, int len);
+static int send_packet(int fd, int family, const unsigned char *pkt, int len);
 static void send_packet_to(int fd, int family, const unsigned char *pkt, int len,
                            const struct sockaddr *to, socklen_t tolen);
 static uint32_t detect_local_ipv4(void);
@@ -487,18 +490,25 @@ static unsigned active_records(const ohos_dnssd_t *d) {
     return services ? services | RECORD_HOST : 0;
 }
 
-static void announce_on(ohos_dnssd_t *d, int fd, int family, uint32_t address,
+static int announce_on(ohos_dnssd_t *d, int fd, int family, uint32_t address,
                         uint32_t ttl, unsigned records) {
-    if (fd < 0 || !records) return;
+    if (fd < 0 || !records) return 0;
     unsigned char packet[MDNS_PACKET_MAX];
     int len = build_announce(d, packet, family, records & RECORD_AIRPLAY, records & RECORD_RAOP,
                              records & RECORD_HOST, ttl, ttl == 0, address);
-    send_packet(fd, family, packet, len);
+    int sent = send_packet(fd, family, packet, len);
+    /* Each service requires a PTR, SRV and TXT; a usable IPv4 endpoint also
+     * requires its host A record. Do not report a partial packet as ready. */
+    int expected = 3 * !!(records & RECORD_AIRPLAY) + 3 * !!(records & RECORD_RAOP) +
+                   (family == AF_INET && address && (records & RECORD_HOST));
+    return sent && packet[7] == expected;
 }
 
 static void announce_all_locked(ohos_dnssd_t *d, uint32_t ttl, unsigned records) {
     for (int i = 0; i < d->n_ifaces; i++) {
-        announce_on(d, d->ifaces[i].fd, AF_INET, d->ifaces[i].addr, ttl, records);
+        mdns_iface4 *link = &d->ifaces[i];
+        int sent = announce_on(d, link->fd, AF_INET, link->addr, ttl, records);
+        if (records & RECORD_AIRPLAY) link->advertised = ttl > 0 && sent;
     }
     announce_on(d, d->sock6, AF_INET6, 0, ttl, records);
 }
@@ -958,6 +968,13 @@ static int refresh_interfaces(ohos_dnssd_t *d) {
         observed[0] = (mdns_iface4){ .addr = addr, .mask = htonl(0xffffff00), .fd = -1 };
     }
 
+    pthread_mutex_lock(&d->lock);
+    d->lan_present = count > 0;
+    for (int i = 0; i < d->n_ifaces; ++i) {
+        mdns_iface4 *link = &d->ifaces[i];
+        if (link->expired || find_iface(observed, count, link) < 0) link->advertised = 0;
+    }
+    pthread_mutex_unlock(&d->lock);
     ohos_dnssd_t probe = {0};
     int added = 0, changed = 0;
     for (int i = 0; i < count; i++) {
@@ -982,7 +999,20 @@ static int refresh_interfaces(ohos_dnssd_t *d) {
         if (probe.sock6 < 0) probe.sock6 = -1;
     }
     int new6 = probe.sock6 >= 0 && probe.sock6 != d->sock6;
-    if (!changed && !new6) return 0;
+    if (!changed && !new6) {
+        /* A joined socket can temporarily reject the multicast announcement.
+         * Retry on the normal interface scan without restarting the listener. */
+        pthread_mutex_lock(&d->lock);
+        for (int i = 0; !d->stop_requested && d->airplay_registered && i < d->n_ifaces; ++i) {
+            mdns_iface4 *link = &d->ifaces[i];
+            if (!link->advertised) {
+                link->advertised = announce_on(d, link->fd, AF_INET, link->addr,
+                                               MDNS_TTL_SERVICE, active_records(d));
+            }
+        }
+        pthread_mutex_unlock(&d->lock);
+        return 0;
+    }
 
     pthread_mutex_lock(&d->lock);
     probe.pub = d->pub;
@@ -1171,7 +1201,7 @@ static int build_airplay_txt(ohos_dnssd_t *d) {
         txt_add(d->airplay_txt, &d->airplay_txt_len, "flags", "0x4") ||
         txt_add(d->airplay_txt, &d->airplay_txt_len, "model", GLOBAL_MODEL) ||
         txt_add(d->airplay_txt, &d->airplay_txt_len, "pk", p->pk ? p->pk : "") ||
-        txt_add(d->airplay_txt, &d->airplay_txt_len, "pi", AIRPLAY_PI) ||
+        (p->pairing_id[0] && txt_add(d->airplay_txt, &d->airplay_txt_len, "pi", p->pairing_id)) ||
         txt_add(d->airplay_txt, &d->airplay_txt_len, "srcvers", AIRPLAY_SRCVERS) ||
         txt_add(d->airplay_txt, &d->airplay_txt_len, "vv", AIRPLAY_VV)) {
         return -1;
@@ -1265,6 +1295,25 @@ const char *dnssd_get_airplay_txt(dnssd_t *dnssd_public, int *length) {
     if (length) *length = d->airplay_txt_len;
     return (const char *) d->airplay_txt;
 }
+int dnssd_get_discovery(dnssd_t *service, const char **advertised_name) {
+    if (advertised_name) *advertised_name = NULL;
+    if (!service || !service->dnssd_private) return DNSSD_UNKNOWN;
+    ohos_dnssd_t *d = service->dnssd_private;
+    pthread_mutex_lock(&d->lock);
+    int state = DNSSD_UNKNOWN;
+    if (d->airplay_registered && !d->stop_requested) {
+        state = d->lan_present ? DNSSD_PUBLISHING : DNSSD_OFFLINE;
+        for (int i = 0; i < d->n_ifaces; ++i) {
+            if (!d->ifaces[i].advertised) continue;
+            state = DNSSD_ADVERTISED;
+            if (advertised_name) *advertised_name = d->published_names[d->name_number - 1];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&d->lock);
+    return state;
+}
+
 const char *dnssd_get_name(dnssd_t *dnssd_public, int *length) {
     if (!dnssd_public) {
         if (length) *length = 0;
@@ -1321,7 +1370,7 @@ uint64_t dnssd_get_airplay_features(dnssd_t *dnssd_public) {
 
 void dnssd_set_pk(dnssd_t *dnssd_public, char *pk_str) {
     if (dnssd_public) {
-        dnssd_public->pk = pk_str;
+        dnssd_bind_pairing_key(dnssd_public, pk_str);
     }
 }
 
@@ -1508,9 +1557,9 @@ static void send_packet_to(int fd, int family, const unsigned char *pkt, int len
 /* Loopback / LAN self-test: a query that arrives on a socket bound to 0.0.0.0 may
  * have been sent to an address we do not own (127.0.0.1, another local alias), so the
  * multicast reply would never reach the sender. Answer the sender directly instead. */
-static void send_packet(int fd, int family, const unsigned char *pkt, int len) {
+static int send_packet(int fd, int family, const unsigned char *pkt, int len) {
     if (fd < 0 || len <= 0) {
-        return;
+        return 0;
     }
     int rc;
     if (family == AF_INET) {
@@ -1529,8 +1578,9 @@ static void send_packet(int fd, int family, const unsigned char *pkt, int len) {
         to.sin6_family = AF_INET6;
         to.sin6_port = htons(MDNS_PORT);
         inet_pton(AF_INET6, MDNS_GROUP6, &to.sin6_addr);
-        sendto(fd, pkt, (size_t) len, MSG_DONTWAIT, (struct sockaddr *) &to, sizeof(to));
+        rc = (int) sendto(fd, pkt, (size_t) len, MSG_DONTWAIT, (struct sockaddr *) &to, sizeof(to));
     }
+    return rc == len;
 }
 
 /* True for interfaces that can carry mDNS: up, multicast-capable, IPv4, not loopback.

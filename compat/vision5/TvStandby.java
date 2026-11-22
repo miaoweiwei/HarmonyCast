@@ -1,8 +1,18 @@
 package com.miaoweiwei.flowcast;
 
 final class TvStandby {
-    static String serviceText(String advertisedName, boolean listening, boolean sessionActive, boolean homePane) {
-        if (!listening || advertisedName.isEmpty()) return "";
+    // State values are supplied by the native DNS-SD responder.
+    static String discoveryStatus(int state) {
+        switch (state) {
+        case 1: return "离线，等待局域网";
+        case 2: return "正在发布 AirPlay 服务";
+        case 3: return "正在广播，等待连接";
+        default: return "正在检查广播状态";
+        }
+    }
+
+    static String serviceText(String advertisedName, int state, boolean sessionActive, boolean homePane) {
+        if (state != 3 || advertisedName.isEmpty()) return "";
         String nameLine = "AirPlay 名称：" + advertisedName;
         if (sessionActive || !homePane) return nameLine;
         return nameLine + "\nMac、iPhone 或 iPad 连入同一局域网后，在「控制中心 → 屏幕镜像」选择上方名称。" +

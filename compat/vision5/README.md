@@ -10,9 +10,24 @@
 
 ## 构建
 
-准备独立的 HarmonyOS API 8 FA 调试工程，包名为 `com.miaoweiwei.flowcast`，Ability 名为 `.MainAbility`，设备类型为 `tv`，声明 `ohos.permission.INTERNET`。在工程中配置与电视匹配的 AppGallery Connect 签名和调试 Profile，使用项目私有的 Hvigor 2.4.2 与对应 JS/Java FA 模板。构建脚本只在打包期间替换该工程的页面模板与兼容窗口主题，结束时恢复原文件。
+仓库中的 `fa/` 是 Vision 5 的 HarmonyOS API 8 FA 工程模板，包名为 `com.miaoweiwei.flowcast`。在 macOS 上准备 Node.js 18（含 npm）、JDK 21、Python 3.8+、Make 和 Perl。将 Node.js 目录加入 `PATH` 并设置 `JAVA_HOME`。SDK 分为两个目录：
 
-在华为 HarmonyOS Native SDK 3.0.0.5（API 7）中交叉编译 OpenSSL 3.4.4 静态库。使用以下命令编译原生库并生成 HAP。音频依赖的版本和校验值随仓库固定，重复构建复用本机缓存。
+- `TV_SDK_ROOT` 包含 `openharmony/8/js`、`openharmony/8/toolchains` 和 `hmscore/3.0.0_8/toolchains`，用于编译和打包 FA。
+- `LEGACY_NATIVE_SDK` 指向华为 HarmonyOS Native SDK 3.0.0.5（API 7）中包含 `llvm` 和 `sysroot` 的目录，用于交叉编译适配电视运行环境的 arm64 原生库。
+
+在仓库根目录执行以下命令。脚本从模板创建临时工程，用锁定的 Hvigor 2.4.2 构建，并逐字节核对 HAP 中的两份原生库与本次编译结果。默认产物是 `compat/vision5/build/FlowCast-Vision5-unsigned.hap`。
+
+```sh
+python3 compat/vision5/build_tv.py \
+  --sdk-root "$TV_SDK_ROOT" \
+  --native-sdk "$LEGACY_NATIVE_SDK"
+```
+
+首次构建会下载 npm 锁文件列出的依赖，以及经过 SHA-256 校验的 OpenSSL、FDK-AAC 和 FFmpeg 源码。后续可加 `--offline` 从 npm 缓存及 `.deps/vision5/cache` 中的源码归档重建。使用 `--deps-dir` 可指定原生依赖缓存目录，使用 `--openssl` 可复用已为 API 7 编译的 OpenSSL 静态库。
+
+### 真机调试签名
+
+在上面的命令中加 `--project "$FA_PROJECT"`，指定一个尚不存在的本机目录以保留完整工程。在其 `build-profile.json5` 中配置与电视和包名匹配的 AppGallery Connect 签名及调试 Profile，随后执行以下命令。已有的私有 FA 工程也可以沿用这组命令：
 
 ```sh
 python3 compat/vision5/build_native.py \
@@ -22,7 +37,7 @@ python3 compat/vision5/build_native.py \
 python3 compat/vision5/build_hap.py "$FA_PROJECT" --node "$NODE_HOME/bin/node"
 ```
 
-在此 FA 工程的 `entry/build/default/outputs/default/` 中取签名的 HAP。手机 Stage HAP 使用 DevEco Studio 的签名配置另行构建。调试包的设备范围由各自 Profile 决定。
+新生成的工程已经编译了原生库，可以直接运行第二条命令。脚本在构建期间为该工程的 Hvigor 替换 FA 页面和窗口模板，结束后还原。取 `$FA_PROJECT/entry/build/default/outputs/default/entry-default-signed.hap` 安装到调试 Profile 覆盖的电视。请将含有签名的工程保存在本机私有目录。手机 Stage HAP 使用 DevEco Studio 的签名配置另行构建。
 
 ## 设备名
 

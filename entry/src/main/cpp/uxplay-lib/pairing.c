@@ -20,6 +20,9 @@
 #include <string.h>
 #include <assert.h>
 #include <stdbool.h>
+#include <ctype.h>
+#include <strings.h>
+#include <openssl/crypto.h>
 #include <openssl/sha.h> // for SHA512_DIGEST_LENGTH
 
 #include "pairing.h"
@@ -30,6 +33,7 @@
 #define SALT_IV "Pair-Verify-AES-IV"
 
 typedef struct srp_s {
+    bool proof_valid;
     unsigned char salt[SRP_SALT_SIZE];
     unsigned char verifier[SRP_VERIFIER_SIZE];
     unsigned char session_key[SRP_SESSION_KEY_SIZE];
@@ -164,7 +168,7 @@ pairing_session_handshake(pairing_session_t *session, const unsigned char ecdh_k
 {
     assert(session);
 
-    if (session->status == STATUS_FINISHED) {
+    if (session->status != STATUS_SETUP || session->ecdh_ours) {
         return -1;
     }
 
@@ -173,7 +177,7 @@ pairing_session_handshake(pairing_session_t *session, const unsigned char ecdh_k
 
     session->ecdh_ours = x25519_key_generate();
 
-    x25519_derive_secret(session->ecdh_secret, session->ecdh_ours, session->ecdh_theirs);
+    if (!x25519_derive_secret(session->ecdh_secret, session->ecdh_ours, session->ecdh_theirs)) return -1;
 
     session->status = STATUS_HANDSHAKE;
     return 0;
@@ -195,198 +199,88 @@ pairing_session_get_public_key(pairing_session_t *session, unsigned char ecdh_ke
 
 
 
-int
-pairing_session_make_nonce(pairing_session_t *session, uint64_t *local_time, const char *client_data, unsigned char *nonce, int len)  {
-    unsigned char hash[SHA512_DIGEST_LENGTH];
-    unsigned char ed_ours[ED25519_KEY_SIZE];
-    if (len > (int) sizeof(hash)) {
-      return -1;
-    }
-    if (!client_data || !local_time || !session || !nonce || len <= 0) {
-      return -2;
-    }
-    ed25519_key_get_raw(ed_ours, session->ed_ours);
-    sha_ctx_t *ctx = sha_init();
-    sha_update(ctx, (const unsigned char *) local_time, sizeof(uint64_t));
-    sha_update(ctx, (const unsigned char *) client_data, strlen(client_data));
-    sha_update(ctx, (const unsigned char *) ed_ours, ED25519_KEY_SIZE);
-    sha_final(ctx, hash, NULL);
-    sha_destroy(ctx);
-    memcpy(nonce, hash, len);
-    return 0;
-}  
+// The challenge advertises RFC 2069 Digest (MD5, no qop), as used by AirPlay.
+// Parse bounded fields independently of their order; quoted URIs may contain commas.
+typedef struct {
+    char *username, *realm, *nonce, *uri, *response, *algorithm;
+} digest_fields_t;
 
-static
-char *get_token(char **cursor, char *token_name, char start_char, char end_char) {
-    char *ptr = *cursor;
-
-    ptr = strstr(ptr, token_name);
-    if (!ptr) {
-        return NULL;
+static bool parse_digest(char *text, digest_fields_t *fields) {
+    if (strncasecmp(text, "Digest ", 7)) return false;
+    char *cursor = text + 7;
+    while (*cursor) {
+        while (*cursor == ' ' || *cursor == '\t') ++cursor;
+        char *name = cursor;
+        while (isalnum((unsigned char)*cursor) || *cursor == '-' || *cursor == '_') ++cursor;
+        char *name_end = cursor;
+        while (*cursor == ' ' || *cursor == '\t') ++cursor;
+        if (name_end == name || *cursor++ != '=') return false;
+        *name_end = 0;
+        while (*cursor == ' ' || *cursor == '\t') ++cursor;
+        char *value = cursor;
+        if (*cursor == '"') {
+            value = ++cursor;
+            char *out = cursor;
+            while (*cursor && *cursor != '"') {
+                if (*cursor == '\\' && !*++cursor) return false;
+                *out++ = *cursor++;
+            }
+            if (*cursor++ != '"') return false;
+            *out = 0;
+        } else {
+            while (*cursor && *cursor != ',' && *cursor != ' ' && *cursor != '\t') ++cursor;
+        }
+        char *end = cursor;
+        while (*cursor == ' ' || *cursor == '\t') ++cursor;
+        if (*cursor && *cursor++ != ',') return false;
+        *end = 0;
+        char **slot = NULL;
+        if (!strcasecmp(name, "username")) slot = &fields->username;
+        else if (!strcasecmp(name, "realm")) slot = &fields->realm;
+        else if (!strcasecmp(name, "nonce")) slot = &fields->nonce;
+        else if (!strcasecmp(name, "uri")) slot = &fields->uri;
+        else if (!strcasecmp(name, "response")) slot = &fields->response;
+        else if (!strcasecmp(name, "algorithm")) slot = &fields->algorithm;
+        else if (!strcasecmp(name, "qop")) return false; // qop was not offered
+        if (slot) {
+            if (*slot) return false;
+            *slot = value;
+        }
     }
-    ptr += strlen(token_name);
-    ptr = strchr(ptr, start_char);
-    if (!ptr) {
-        return NULL;
-    }
-       
-    char *token = ++ptr;
-    ptr = strchr(ptr, end_char);
-    if (!ptr) {
-        return NULL;
-    }
-    
-    *(ptr++) = '\0';
-    *cursor = ptr;
-    return token; 
+    return fields->username && fields->realm && fields->nonce && fields->uri && fields->response;
 }
 
-//#define test_digest
-bool
-pairing_digest_verify(const char *method, const char * authorization, const char *password) {
-  /* RFC 2617 HTTP md5 Digest password authentication */
-    size_t authlen = strlen(authorization);
-    char *sentence = (char *) malloc(authlen + 1);
-    if (!sentence) {
-        printf("Memory allocation failure (sentence)\n");
-        exit(1);
+static void digest_hash(const char *first, const char *second, const char *third, char hex[33]) {
+    md5_ctx_t *ctx = md5_init();
+    const unsigned char colon = ':';
+    md5_update(ctx, (const unsigned char *)first, strlen(first));
+    md5_update(ctx, &colon, 1);
+    md5_update(ctx, (const unsigned char *)second, strlen(second));
+    if (third) {
+        md5_update(ctx, &colon, 1);
+        md5_update(ctx, (const unsigned char *)third, strlen(third));
     }
-    memcpy(sentence, authorization, authlen);
-    *(sentence + authlen) = '\0';
-    char *username = NULL;
-    char *realm = NULL;
-    char *nonce = NULL;
-    char *uri = NULL;
-    char *qop = NULL;
-    char *nc = NULL;
-    char *cnonce = NULL;
-    char *response = NULL;
-    
-    char *cursor = sentence;
-    const char *pwd = password;
-    const char *mthd = method;
-    int len = 0;
-    char *raw = NULL;
-    bool authenticated;
+    unsigned char hash[16];
+    md5_final(ctx, hash, NULL);
+    md5_destroy(ctx);
+    for (size_t i = 0; i < sizeof(hash); ++i) snprintf(hex + i * 2, 3, "%02x", hash[i]);
+}
 
-#ifdef test_digest
-    char testauth[] = "Digest username=\"Mufasa\","
-                 "realm=\"testrealm@host.com\","
-                 "nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\","
-                 "uri=\"/dir/index.html\","
-                 "qop=auth,"
-                 "nc=00000001,"
-                 "cnonce=\"0a4f113b\","
-                 "response=\"6629fae49393a05397450978507c4ef1\","
-                 "opaque=\"5ccc069c403ebaf9f0171e9517f40e41\""
-    ;
-    pwd = "Circle Of Life";
-    mthd = "GET";
-    cursor = testauth;
-    
-    char HA1[] = "939e7578ed9e3c518a452acee763bce9";
-    char HA2[] = "39aff3a2bab6126f332b942af96d3366";
-#endif
-    username = get_token(&cursor, "username", '\"', '\"');
-    realm = get_token(&cursor, "realm", '\"', '\"');
-    nonce = get_token(&cursor,"nonce", '\"', '\"');
-    uri = get_token(&cursor,"uri", '\"', '\"');
-    qop = get_token(&cursor, "qop", '=', ',');
-    if (qop) {
-        nc = get_token(&cursor, "nc", '=', ',');
-        cnonce = get_token(&cursor, "cnonce", '\"', '\"');
-    }
-    response = get_token(&cursor, "response", '\"', '\"');
-
-#ifdef test_digest
-    printf("username: [%s]  realm: [%s]\n", username, realm);
-    printf("nonce: [%s]\n", nonce);
-    printf("method: [%s]\n", mthd);
-    printf("uri: [%s]\n", uri);
-    if (qop) {
-        printf("qop: [%s], nc=[%s], cnonce: [%s]\n", qop, nc, cnonce);
-    }
-    printf("response: [%s]\n", response);
-
-#endif
-    
-    /* H1 = H(username : realm : password ) */
-    len = strlen(username) + strlen(realm) + strlen(pwd) + 3;
-    raw = (char *) calloc(len, sizeof(char));
-    if (!raw) {
-        printf("Memory allocation failure (raw)\n");
-        exit(1);
-    }
-    strcat(raw, username);
-    strcat(raw, ":");
-    strcat(raw, realm);
-    strcat(raw, ":");
-    strcat(raw, pwd);   
-    char *hash1 = get_md5(raw);
-    free (raw);    
-    
-#ifdef test_digest
-    printf("hash1: should be %s, was: %s\n", HA1, hash1);
-#endif
-    
-    /* H2 = H(method : uri) */
-    len = strlen(mthd) + strlen(uri) + 2;
-    raw  = (char *) calloc(len, sizeof(char));
-    if (!raw) {
-        printf("Memory allocation failure (raw)\n");
-        exit(1);
-    }
-    strcat(raw, mthd);
-    strcat(raw, ":");
-    strcat(raw, uri);
-    char *hash2 = get_md5(raw);
-    free (raw);
-
-#ifdef test_digest
-    printf("hash2: should be %s, was:  %s\n", HA2, hash2);
-#endif
-
-    /* result = H(H1 : nonce (or nonce:nc:cnonce:qop) : H2) */    
-    len = strlen(hash1) +  strlen(nonce) + strlen(hash2) + 3;
-    if (qop) {
-        len += strlen(nc) + strlen(cnonce) + strlen(qop) + 3;
-    }
-    raw = (char *) calloc(len, sizeof(char));
-    if (!raw) {
-        printf("Memory allocation failure (raw)\n");
-        exit(1);
-    }
-    strncat(raw, hash1, len - strlen(raw) - 1);
-    strncat(raw, ":", len - strlen(raw) - 1);
-    strncat(raw, nonce, len - strlen(raw) - 1);
-    strncat(raw, ":", len - strlen(raw) - 1);      
-    if (qop) {
-        strncat(raw, nc, len - strlen(raw) - 1);
-        strncat(raw, ":", len - strlen(raw) - 1);  
-        strncat(raw, cnonce, len - strlen(raw) - 1);
-        strncat(raw, ":", len - strlen(raw) - 1);  
-        strncat(raw, qop, len - strlen(raw) - 1);
-        strncat(raw, ":", len - strlen(raw) - 1);  
-    }
-    strncat(raw, hash2, len - strlen(raw) - 1);
-    free (hash1);
-    free (hash2);
-    char *result = get_md5(raw);
-    free (raw);
-    authenticated = (strcmp(result,response) ? false : true);
-
-#ifdef test_digest
-    printf("result: should be %s, was:  %s, authenticated is %s\n", response, result, (authenticated ? "true" : "false"));
-#endif
-
-    free (result);
-    free(sentence);
-
-#ifdef test_digest
-    exit(0);
-#endif
-
-    return authenticated;
+bool pairing_digest_verify(const char *method, const char *uri, const char *authorization,
+                           const char *nonce, const char *password) {
+    char header[1025]; // matches the RTSP request-header limit
+    if (!authorization || strlen(authorization) >= sizeof(header) || !nonce || !*nonce) return false;
+    strcpy(header, authorization);
+    digest_fields_t fields = {0};
+    if (!parse_digest(header, &fields) || strcmp(fields.realm, "raop") ||
+        strcmp(fields.uri, uri) || strcmp(fields.nonce, nonce) || strlen(fields.response) != 32 ||
+        (fields.algorithm && strcasecmp(fields.algorithm, "MD5"))) return false;
+    char h1[33], h2[33], expected[33];
+    digest_hash(fields.username, fields.realm, password, h1);
+    digest_hash(method, uri, NULL, h2);
+    digest_hash(h1, nonce, h2, expected);
+    for (int i = 0; i < 32; ++i) fields.response[i] = (char)tolower((unsigned char)fields.response[i]);
+    return CRYPTO_memcmp(fields.response, expected, 32) == 0;
 }
 
 int
@@ -485,24 +379,18 @@ pairing_destroy(pairing_t *pairing)
 
 int
 random_pin() {
-    unsigned char random_bytes[2] = { 0 };
-    unsigned short random_short = 0;
-    int ret = 0;
-    /* create a random unsigned short in range 1-9999 */
-    while (!random_short) {
-        if ((ret = get_random_bytes(random_bytes, sizeof(random_bytes))  < 1)) {
-            return -1;
-        }
-         memcpy(&random_short, random_bytes, sizeof(random_bytes));
-         random_short = random_short % 10000;
-    }
-    return (int) random_short; 
+    uint16_t value;
+    // Rejection sampling gives every displayed code the same probability.
+    do {
+        if (get_random_bytes((unsigned char *)&value, sizeof(value)) != 1) return -1;
+    } while (value >= 60000);
+    return value % 10000;
 }
 
 int
 srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_id, const char *pin,
              const char **salt, int *len_salt,  char **pk, int *len_pk) {
-    if (strlen(device_id) > SRP_USERNAME_SIZE) {
+    if (!device_id || !*device_id || strlen(device_id) > SRP_USERNAME_SIZE) {
         return -1;
     }
 
@@ -517,7 +405,7 @@ srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_
         return -2;
     }
 
-    get_random_bytes(session->srp->private_key, SRP_PRIVATE_KEY_SIZE);
+    if (get_random_bytes(session->srp->private_key, SRP_PRIVATE_KEY_SIZE) != 1) return -2;
     
     const unsigned char *srp_b = session->srp->private_key;
     unsigned char * srp_B = NULL;
@@ -537,7 +425,9 @@ srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_
     int s_offset = SRP_SALT_SIZE - len_s;
     int v_offset = SRP_VERIFIER_SIZE - len_v;
     
-    if (s_offset < 0 || v_offset < 0) {
+    if (!srp_s || !srp_v || len_s <= 0 || len_v <= 0 || s_offset < 0 || v_offset < 0) {
+        free(srp_s);
+        free(srp_v);
         return -3;
     }
 
@@ -550,7 +440,7 @@ srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_
         memset(session->srp->verifier, 0, v_offset);
     }
 
-    *salt = (char *) session->srp->salt;
+    *salt = (char *) session->srp->salt + s_offset;
     *len_salt = len_s;
 
     srp_create_server_ephemeral_key(SRP_SHA, SRP_NG,
@@ -565,12 +455,14 @@ srp_new_user(pairing_session_t *session, pairing_t *pairing, const char *device_
     free(srp_s);
     free(srp_v);
 
-    return 0;
+    return srp_B && len_B > 0 ? 0 : -3;
 }
 
 int
 srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigned char *A,
                    int len_A, unsigned char *proof, int proof_len) {
+    if (!session->srp || session->srp->proof_valid || !A || len_A <= 0 ||
+        len_A > SRP_PK_SIZE || !proof || proof_len != SRP_PROOF_SIZE) return -1;
     int authenticated  = 0;
     const unsigned char *B =  NULL;
     const unsigned char *b = session->srp->private_key;
@@ -587,6 +479,7 @@ srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigne
                                                     b, len_b,
                                                     &B, &len_B, NULL, NULL, 1);
 
+    if (!verifier) return -1;
     srp_verifier_verify_session(verifier, proof, &M2);
     authenticated = srp_verifier_is_authenticated(verifier);
     if (authenticated == 0) {
@@ -597,9 +490,11 @@ srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigne
         return -1;
     }
     session_key = srp_verifier_get_session_key(verifier, &len_K);
-    if (len_K != SRP_SESSION_KEY_SIZE) {
+    if (!session_key || !M2 || len_K != SRP_SESSION_KEY_SIZE) {
+        srp_verifier_delete(verifier);
         return -2;
     }
+    session->srp->proof_valid = true;
     memcpy(session->srp->session_key, session_key, len_K);
     memcpy(proof, M2, proof_len);
     srp_verifier_delete(verifier);
@@ -608,6 +503,7 @@ srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const unsigne
 int
 srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing,
                        unsigned char *epk, unsigned char *auth_tag) {
+    if (!session->srp || !session->srp->proof_valid) return -1;
     unsigned char aesKey[16] = {0}, aesIV[16] = {0};
     unsigned char hash[SHA512_DIGEST_LENGTH] = {0};
     unsigned char pk[ED25519_KEY_SIZE] = {0};
@@ -636,10 +532,7 @@ srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing,
 
     /* decrypt client epk to authenticate client using auth_tag */
     int pk_len_client  = gcm_decrypt(epk, ED25519_KEY_SIZE, pk, aesKey, aesIV, auth_tag);
-    if (pk_len_client <= 0) {
-       /* authentication failed */
-         return pk_len_client;
-    }
+    if (pk_len_client != ED25519_KEY_SIZE) return -1;
 
     /* success, from server viewpoint */
     memcpy(session->client_pk, pk, ED25519_KEY_SIZE);
@@ -654,19 +547,14 @@ srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing,
     return epk_len;    
 }
 
-void get_pairing_session_client_data(pairing_session_t *session, char **username, char **client_pk64) {
-    int len64 = 4 * (1 + (ED25519_KEY_SIZE / 3)) + 1;
-    *username = session->username;
-    if (session->pair_setup) {
-      *client_pk64 = (char *) calloc(len64, sizeof(char));
-        pk_to_base64(session->client_pk, ED25519_KEY_SIZE, *client_pk64, len64);
-    } else {
-        *client_pk64 = NULL;
-    }
+void ed25519_pk_to_base64(const unsigned char *pk, char **pk64) {
+    int len = 4 * ((ED25519_KEY_SIZE + 2) / 3) + 1;
+    *pk64 = (char *)calloc(len, 1);
+    if (*pk64) pk_to_base64(pk, ED25519_KEY_SIZE, *pk64, len);
 }
 
-void ed25519_pk_to_base64(const unsigned char *pk, char  **pk64) {
-    int len64 = 4 * (1 + (ED25519_KEY_SIZE / 3)) + 1;
-    *pk64 = (char *) calloc(len64, sizeof(char));
-    pk_to_base64(pk, ED25519_KEY_SIZE, *pk64, len64);
+char *pairing_session_client_key(pairing_session_t *session) {
+    char *key = NULL;
+    if (session->pair_setup) ed25519_pk_to_base64(session->client_pk, &key);
+    return key;
 }

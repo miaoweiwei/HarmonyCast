@@ -15,7 +15,7 @@ typedef struct cast_config_s {
     int max_fps;               /* 0 = 30 */
     int overscanned;           /* 0 = off */
     int audio_enabled;         /* 0 = local mute; AirPlay audio transport stays active */
-    int pin;                   /* 0 = no pin/password */
+    int pin;                   /* 0 = open, 1 = pair new sender, 2 = code every cast */
     int h265;                  /* 1 = advertise HEVC support */
     int log_level;             /* 0..8, 6 = info, 7 = debug */
     int tcp_ports[3];          /* {mirror_data, raop, airplay}; 0 = dynamic */
@@ -26,6 +26,8 @@ typedef struct cast_config_s {
 int cast_start(const cast_config_t *config);
 void cast_stop(void);
 int cast_is_running(void);
+/* Returns 1 for a current four-digit challenge, otherwise writes an empty string. */
+int cast_copy_pairing_pin(char out[5]);
 /* Update only the next /info handshake; the current media session stays intact. */
 int cast_set_display_size(int width, int height);
 void cast_get_display_sizes(int *requested_width, int *requested_height,
@@ -38,6 +40,8 @@ const char *cast_get_airplay_txt(int *len);
  * the snapshot; it remains valid across network changes and receiver stop. */
 enum { CAST_SERVICE_NAME_CAPACITY = 64 };
 void cast_copy_service_name(char name[CAST_SERVICE_NAME_CAPACITY]);
+/* Atomic discovery state and actually published name (empty until ready). */
+int cast_get_discovery(char advertised_name[CAST_SERVICE_NAME_CAPACITY]);
 int cast_get_http_port(void);
 
 /* Statistics for the UI. */

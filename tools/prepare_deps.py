@@ -14,6 +14,14 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def host_libcrypto(sdk):
+    override = os.getenv('FLOWCAST_HOST_LIBCRYPTO')
+    lib = Path(override) if override else next((sdk / 'llvm/python3/lib').glob('python*/lib/libcrypto.3.dylib'), None)
+    if not lib or not lib.is_file():
+        raise SystemExit("Native tests need DevEco's Mac host libcrypto or FLOWCAST_HOST_LIBCRYPTO")
+    return lib
+
+
 def native_sdk(hint):
     candidates = [Path(hint)] if hint else []
     if os.environ.get('DEVECO_SDK_HOME'):

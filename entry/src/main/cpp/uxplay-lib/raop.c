@@ -23,6 +23,7 @@
 #include "../airplay_events.h"
 #include "raop_rtp.h"
 #include "pairing.h"
+#include "pin_access.h"
 #include "httpd.h"
 
 #include "global.h"
@@ -75,9 +76,15 @@ struct raop_s {
 
     int audio_delay_micros;
 
-     /* for temporary storage of pin during pair-pin start */
+    /* httpd dispatches requests and connection cleanup on its single event thread. */
+    uint64_t pin_deadline;
+    int pending_pin;
+    unsigned char pin_peer[16];
+    int pin_peer_len;
+    unsigned int pin_zone;
+    struct raop_conn_s *pin_owner;
     unsigned short pin;
-    bool use_pin;
+    int pin_mode;
   
      /* public key as string */
     char pk_str[2*ED25519_KEY_SIZE + 1];
@@ -91,8 +98,8 @@ struct raop_s {
     bool hls_pending;
   
     /* used in digest authentication */
-    char *nonce;
-    char *random_pw;
+    char nonce[33];
+    int last_session_code;
     unsigned char auth_fail_count;
 
     /* used for setting HLS video language choices */
@@ -120,7 +127,10 @@ struct raop_conn_s {
     connection_type_t connection_type; 
 
     char *client_session_id;
-    bool authenticated;
+    bool authenticated; /* digest authentication */
+    bool pin_key_checked;
+    bool pin_verified;
+    bool counted;
     bool have_active_remote;
 };
 typedef struct raop_conn_s raop_conn_t;
@@ -182,7 +192,8 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
 
     conn->have_active_remote = false;
     
-    if (raop->callbacks.conn_init) {
+    if (raop->pin_mode == ACCESS_OPEN && raop->callbacks.conn_init) {
+        conn->counted = true;
         raop->callbacks.conn_init(raop->callbacks.cls);
     }
 
@@ -270,7 +281,22 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
     const char *host = http_request_get_header(request, "Host");
     hls_request =  (host && !cseq && !client_session_id);
 
-    if (conn->connection_type == CONNECTION_TYPE_UNKNOWN) {
+    pin_access_t access = pin_request_access(raop->pin_mode,
+        raop->pin_mode == ACCESS_SESSION_CODE ? conn->authenticated : conn->pin_verified,
+        protocol, method, url, client_session_id || hls_request);
+    bool preflight = access == PIN_PREFLIGHT;
+    if (access == PIN_DENIED) {
+        *response = http_response_create();
+        http_response_init(*response, protocol, 470, "Client Authentication Failure");
+        goto finish;
+    }
+    if (access == PIN_DIGEST_CHALLENGE) {
+        *response = http_response_create();
+        if (!authorize_session_code(conn, request, *response)) goto finish;
+        http_response_destroy(*response);
+        *response = NULL;
+    }
+    if (!preflight && conn->connection_type == CONNECTION_TYPE_UNKNOWN) {
         if (cseq || ble) {
             if (httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_RAOP)) {
                 char ipaddr[40] = { '\0' };
@@ -291,6 +317,10 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
             logger_log(raop->logger, LOGGER_DEBUG, "New connection %p identified as Connection type RAOP", ptr);
             httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_RAOP);
             conn->connection_type = CONNECTION_TYPE_RAOP;
+            if (raop->pin_mode != ACCESS_OPEN && raop->callbacks.conn_init) {
+                conn->counted = true;
+                raop->callbacks.conn_init(raop->callbacks.cls);
+            }
         } else if (client_session_id) {
             logger_log(raop->logger, LOGGER_DEBUG, "New connection %p identified as Connection type AirPlay", ptr);            
             httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_AIRPLAY);
@@ -340,7 +370,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
 	    http_response_add_header(*response, "Audio-Jack-Status", "connected; type=digital");
     }
 
-    if (!conn->have_active_remote) {
+    if (!preflight && !conn->have_active_remote) {
         const char *active_remote = http_request_get_header(request, "Active-Remote");
         if (active_remote) {
             conn->have_active_remote = true;
@@ -357,7 +387,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
     }
     char *header_str= NULL; 
     http_request_get_header_string(request, &header_str);
-    if (header_str && logger_debug) {
+    if (header_str && logger_debug && !http_request_get_header(request, "Authorization")) {
         logger_log(raop->logger, LOGGER_DEBUG, "%s", header_str);
         bool data_is_plist = (strstr(header_str,"apple-binary-plist") != NULL);
         bool data_is_text = (strstr(header_str,"text/") != NULL);
@@ -553,7 +583,12 @@ conn_destroy(void *ptr) {
     logger_log(raop->logger, LOGGER_DEBUG, "Destroying connection");
     airplay_events_owner_ended(conn);
 
-    if (raop->callbacks.conn_destroy) {
+    if (raop->pin_owner == conn) {
+        // A native password prompt may use a new TCP connection for its reply.
+        if (raop->pin_mode == ACCESS_SESSION_CODE) raop->pin_owner = NULL;
+        else clear_pending_pin(raop);
+    }
+    if (conn->counted && raop->callbacks.conn_destroy) {
         raop->callbacks.conn_destroy(raop->callbacks.cls);
     }
 
@@ -569,7 +604,7 @@ conn_destroy(void *ptr) {
         raop_ntp_destroy(conn->raop_ntp);
     }
 
-    if (raop->callbacks.video_flush) {
+    if (conn->counted && raop->callbacks.video_flush) {
         raop->callbacks.video_flush(raop->callbacks.cls);
     }
 
@@ -627,7 +662,8 @@ raop_init(raop_callbacks_t *callbacks) {
 
     /* initialise stored pin */
     raop->pin = 0;
-    raop->use_pin = false;
+    raop->pin_mode = ACCESS_OPEN;
+    raop->last_session_code = -1;
 
     /* initialize switch for display of client's streaming data records */    
     raop->clientFPSdata = 0;
@@ -643,7 +679,6 @@ raop_init(raop_callbacks_t *callbacks) {
     raop->hls_support = false;
     raop->hls_pending = false;
     
-    raop->nonce = NULL;
 
     raop->lang = NULL;
     raop->lang_subtitles = NULL;
@@ -708,12 +743,6 @@ raop_destroy(raop_t *raop) {
         httpd_destroy(raop->httpd);
         airplay_events_shutdown();
         logger_destroy(raop->logger);
-        if (raop->nonce) {
-            free(raop->nonce);
-        }
-        if (raop->random_pw) {
-            free(raop->random_pw);
-        }
 
         free(raop);
 
@@ -766,7 +795,9 @@ int raop_set_plist(raop_t *raop, const char *plist_item, const int value) {
         if (raop->audio_delay_micros != value) retval = 1;
     } else if (strcmp(plist_item, "pin") == 0) {
         raop->pin = value;
-        raop->use_pin = true;
+        raop->pin_mode = ACCESS_PAIRED;
+    } else if (strcmp(plist_item, "sessionPassword") == 0) {
+        raop->pin_mode = value ? ACCESS_SESSION_CODE : ACCESS_OPEN;
     } else if (strcmp(plist_item, "hls") == 0) {
         raop->hls_support = (value > 0 ? true : false);
     } else {

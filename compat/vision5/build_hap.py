@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package FlowCast's Java FA sources using an isolated, signed Hvigor 2.4 TV project."""
+"""Package FlowCast's Java FA sources with the project's Hvigor 2.4 and signing settings."""
 import argparse
 from contextlib import contextmanager, ExitStack
 import fcntl
@@ -36,7 +36,7 @@ def temporary_template(path, value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('project', type=Path, help='private FA project with SDK and signing configured')
+    parser.add_argument('project', type=Path, help='FA project with SDK and local Hvigor dependencies')
     parser.add_argument('--node', default='node')
     args = parser.parse_args()
     project = args.project.resolve()

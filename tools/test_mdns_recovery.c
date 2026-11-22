@@ -20,6 +20,7 @@ static atomic_int enumerate_reversed, enumeration_error;
 static atomic_uint wifi_index = 2;
 static atomic_int scans;
 static atomic_int reject_join;
+static atomic_int reject_announcement, failed_announcements;
 static atomic_int rejected_joins;
 static atomic_int successful_joins;
 static atomic_int live_memberships;
@@ -157,6 +158,11 @@ static ssize_t observe_packet(int fd, const void *buffer, size_t length, int fla
         }
     }
     if (address && airplay && raop) {
+        if (atomic_load(&reject_announcement)) {
+            atomic_fetch_add(&failed_announcements, 1);
+            errno = ENETUNREACH;
+            return -1;
+        }
         assert(airplay == raop);
         atomic_store(&advertised_number, airplay);
         if (address == atomic_load(&ethernet_address)) atomic_store(&advertised_ethernet, address);
@@ -231,9 +237,16 @@ int main(void) {
     assert(receiver && !error);
     assert(dnssd_register_raop(receiver, 7000) == 0); /* started while Wi-Fi is off */
     assert(dnssd_register_airplay(receiver, 7000) == 0);
+    const char *name = NULL;
+    assert(dnssd_get_discovery(receiver, &name) == DNSSD_OFFLINE && !name);
 
+    atomic_store(&reject_announcement, 1);
     atomic_store(&wifi_address, old_ip);
+    WAIT_FOR(atomic_load(&failed_announcements) > 0);
+    assert(dnssd_get_discovery(receiver, &name) == DNSSD_PUBLISHING && !name);
+    atomic_store(&reject_announcement, 0);
     WAIT_FOR(atomic_load(&advertised_address) == old_ip);
+    assert(dnssd_get_discovery(receiver, &name) == DNSSD_ADVERTISED && strcmp(name, "Receiver") == 0);
     int joins = atomic_load(&successful_joins);
     int first_scan = atomic_load(&scans);
     WAIT_FOR(atomic_load(&scans) >= first_scan + 3);
@@ -250,10 +263,12 @@ int main(void) {
 
     atomic_store(&wifi_address, 0);
     WAIT_FOR(atomic_load(&live_memberships) == 0);
+    assert(dnssd_get_discovery(receiver, &name) == DNSSD_OFFLINE && !name);
     atomic_store(&advertised_address, 0);
     atomic_store(&reject_join, 1);
     atomic_store(&wifi_address, new_ip);
     WAIT_FOR(atomic_load(&rejected_joins) > 0);
+    WAIT_FOR(dnssd_get_discovery(receiver, &name) == DNSSD_PUBLISHING && !name);
     assert(!atomic_load(&advertised_address));
     atomic_store(&reject_join, 0); /* same address; must retry failed membership */
     WAIT_FOR(atomic_load(&advertised_address) == new_ip);
@@ -275,8 +290,10 @@ int main(void) {
     WAIT_FOR(atomic_load(&advertised_number) == 2);
     assert(atomic_load(&successful_joins) == joins + 1);
     assert(strcmp(dnssd_get_name(receiver, NULL), "Receiver (2)") == 0);
+    assert(dnssd_get_discovery(receiver, &name) == DNSSD_ADVERTISED && strcmp(name, "Receiver (2)") == 0);
 
     dnssd_unregister_airplay(receiver);
+    assert(dnssd_get_discovery(receiver, &name) != DNSSD_ADVERTISED && !name);
     dnssd_unregister_raop(receiver);
     dnssd_destroy(receiver);
     assert(atomic_load(&live_memberships) == 0);

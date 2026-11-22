@@ -22,6 +22,7 @@
 #include <assert.h>
 #include <ctype.h>
 
+#include "dnssd_identity.h"
 #include "dnssd.h"
 
 #include "dnssdint.h"
@@ -159,7 +160,7 @@ uint64_t dnssd_get_airplay_features(dnssd_t *dnssd) {
 }
 
 void dnssd_set_pk(dnssd_t *dnssd, char * pk_str) {
-    dnssd->pk = pk_str;
+    dnssd_bind_pairing_key(dnssd, pk_str);
 }
 
 void dnssd_set_airplay_features(dnssd_t *dnssd, int bit, int val) {

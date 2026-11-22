@@ -60,9 +60,9 @@ int srp_validate_proof(pairing_session_t *session, pairing_t *pairing, const uns
                        int len_A, unsigned char *proof, int proof_len);
 int srp_confirm_pair_setup(pairing_session_t *session, pairing_t *pairing, unsigned char *epk,
                            unsigned char *auth_tag);
-void get_pairing_session_client_data(pairing_session_t *session, char **username, char **client_pk);
+char *pairing_session_client_key(pairing_session_t *session);
 void ed25519_pk_to_base64(const unsigned char *pk, char **pk64);
-int pairing_session_make_nonce(pairing_session_t *session, uint64_t *local_time, const char *client_data, unsigned char *nonce, int len);
-bool pairing_digest_verify(const char *method, const char * authorization, const char *password);
+bool pairing_digest_verify(const char *method, const char *uri, const char *authorization,
+                           const char *nonce, const char *password);
 
 #endif

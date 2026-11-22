@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { panelVisible, sessionPhase, serviceText } from '../entry/src/main/ets/services/ReceiverPanel.ts';
+import { pairingModeFromSetting, panelVisible, sessionPhase, serviceText, discoveryStatus } from '../entry/src/main/ets/services/ReceiverPanel.ts';
+
+test('idle status distinguishes an offline receiver from a pending or sent advertisement', () => {
+  assert.equal(discoveryStatus(0), '正在检查广播状态');
+  assert.equal(discoveryStatus(1), '离线，等待局域网');
+  assert.equal(discoveryStatus(2), '正在发布 AirPlay 服务');
+  assert.equal(discoveryStatus(3), '正在广播，等待连接');
+});
 
 test('only a running receiver without a sender advertises waiting instructions', () => {
   const name = '客厅屏幕 (2)';
@@ -40,4 +47,11 @@ test('hiding controls requires a live picture; reopening always works', () => {
   }
   assert.equal(panelVisible(false, 'MIRRORING'), false);
   assert.equal(panelVisible(true, 'MIRRORING'), true);
+});
+
+test('pairing policy preserves existing receiver preferences and all three choices', () => {
+  assert.equal(pairingModeFromSetting(false), 0);
+  assert.equal(pairingModeFromSetting(true), 1);
+  for (const mode of [0, 1, 2]) assert.equal(pairingModeFromSetting(mode), mode);
+  assert.throws(() => pairingModeFromSetting(3));
 });

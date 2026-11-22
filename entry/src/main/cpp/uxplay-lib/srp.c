@@ -267,7 +267,7 @@ struct SRPVerifier
 #endif
 };
 
-#if 0   /*begin removed section 3*/
+#ifdef FLOWCAST_TEST_SRP_CLIENT
 struct SRPUser
 {
     SRP_HashAlgorithm  hash_alg;
@@ -958,7 +958,7 @@ void srp_verifier_verify_session( struct SRPVerifier * ver, const unsigned char 
 }
 
 /*******************************************************************************/
-#if 0    /*begin removed section 4 */
+#ifdef FLOWCAST_TEST_SRP_CLIENT
 struct SRPUser * srp_user_new( SRP_HashAlgorithm alg, SRP_NGType ng_type, const char * username,
                                const unsigned char * bytes_password, int len_password,
                                const char * n_hex, const char * g_hex,

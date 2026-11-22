@@ -8,6 +8,10 @@ extern "C" void cast_notify_conn_count(int) {}
 
 static const char *published_name = "Studio";
 extern "C" const char *dnssd_get_name(dnssd_t *, int *) { return published_name; }
+extern "C" int dnssd_get_discovery(dnssd_t *service, const char **name) {
+    *name = service ? published_name : nullptr;
+    return service ? DNSSD_ADVERTISED : DNSSD_UNKNOWN;
+}
 
 int main() {
     // A fresh discovery claim on another LAN must reach both UI bridges. A
@@ -15,12 +19,14 @@ int main() {
     char before[64], after[64];
     g_state.dnssd = reinterpret_cast<dnssd_t *>(&published_name);
     cast_copy_service_name(before);
+    assert(cast_get_discovery(after) == DNSSD_ADVERTISED && std::strcmp(before, after) == 0);
     published_name = "Studio (2)";
     cast_copy_service_name(after);
     assert(std::strcmp(before, "Studio") == 0 && std::strcmp(after, "Studio (2)") == 0);
     g_state.dnssd = nullptr;
     cast_copy_service_name(after);
     assert(after[0] == '\0');
+    assert(cast_get_discovery(before) == DNSSD_UNKNOWN && before[0] == '\0');
     // Updating the target preserves a live receiver and its negotiated picture.
     g_state.running = true;
     g_state.open_connections = 2;

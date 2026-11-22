@@ -13,6 +13,9 @@
 #include <cstring>
 #include <cstdlib>
 #include <mutex>
+#include <fcntl.h>
+#include <unistd.h>
+#include "uxplay-lib/pin_access.h"
 #include <string>
 
 extern "C" {
@@ -46,6 +49,8 @@ struct CastState {
     int codec = 0;
     int http_port = 0;
     std::string pin;
+    uint64_t pin_deadline = 0;
+    std::string paired_clients_path;
     std::mutex lock;
 };
 
@@ -279,30 +284,47 @@ void cb_display_pin(void *cls, char *pin) {
     {
         std::lock_guard<std::mutex> guard(g_state.lock);
         g_state.pin = pin ? pin : "";
+        g_state.pin_deadline = pin_monotonic_seconds() + PIN_LIFETIME_SECONDS;
     }
     cast_notify_pin(pin ? pin : "");
 }
 
-void cb_register_client(void *cls, const char *device_id, const char *pk_str, const char *name) {
-    (void) cls;
-    (void) device_id;
-    (void) pk_str;
-    (void) name;
-    cast_notify_log(LOGGER_INFO, "client registered for pin pairing");
-}
-
-bool cb_check_register(void *cls, const char *pk_str) {
-    (void) cls;
-    (void) pk_str;
-    return true;
-}
-
-const char *cb_passwd(void *cls, int *len) {
-    (void) cls;
-    if (len) {
-        *len = 0;
+// Only SRP-authenticated 32-byte Ed25519 public keys reach this registry.
+bool registered_key(FILE *file, const char *key) {
+    char line[64];
+    while (fgets(line, sizeof(line), file)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (strcmp(line, key) == 0) return true;
     }
-    return nullptr;
+    return false;
+}
+
+bool cb_register_client(void *, const char *key) {
+    std::lock_guard<std::mutex> guard(g_state.lock);
+    if (!key || strlen(key) != 44 || g_state.paired_clients_path.empty()) return false;
+    int fd = open(g_state.paired_clients_path.c_str(), O_CREAT | O_RDWR | O_APPEND, 0600);
+    if (fd < 0) return false;
+    FILE *file = fdopen(fd, "a+");
+    if (!file) {
+        close(fd);
+        return false;
+    }
+    rewind(file);
+    // A leading newline separates this record even after an interrupted append.
+    bool saved = registered_key(file, key) ||
+                 (fseek(file, 0, SEEK_END) == 0 && fprintf(file, "\n%s\n", key) == 46 &&
+                  fflush(file) == 0 && fsync(fd) == 0);
+    return fclose(file) == 0 && saved;
+}
+
+bool cb_check_register(void *, const char *key) {
+    std::lock_guard<std::mutex> guard(g_state.lock);
+    if (!key || strlen(key) != 44 || g_state.paired_clients_path.empty()) return false;
+    FILE *file = fopen(g_state.paired_clients_path.c_str(), "r");
+    if (!file) return false;
+    bool found = registered_key(file, key);
+    fclose(file);
+    return found;
 }
 
 void cb_export_dacp(void *cls, const char *active_remote, const char *dacp_id) {
@@ -390,7 +412,6 @@ void install_callbacks(raop_callbacks_t *cbs) {
     cbs->display_pin = cb_display_pin;
     cbs->register_client = cb_register_client;
     cbs->check_register = cb_check_register;
-    cbs->passwd = cb_passwd;
     cbs->export_dacp = cb_export_dacp;
     cbs->on_video_play = cb_on_video_play;
     cbs->on_video_scrub = cb_on_video_scrub;
@@ -430,10 +451,22 @@ extern "C" int cast_start(const cast_config_t *config) {
         return 0;
     }
 
+    // Apple remembers the receiver public key. Keep PIN-mode trust independent
+    // of transient/open-mode pairing when the user switches access policy.
+    std::string pin_keyfile;
+    const char *keyfile = config->keyfile && *config->keyfile ? config->keyfile : nullptr;
+    if (config->pin < ACCESS_OPEN || config->pin > ACCESS_SESSION_CODE) return -1;
+    if (config->pin == ACCESS_PAIRED) {
+        if (!keyfile) return -1;
+        pin_keyfile = std::string(keyfile) + ".pin";
+        keyfile = pin_keyfile.c_str();
+    }
     if (cast_set_display_size(config->width > 0 ? config->width : 1920,
                               config->height > 0 ? config->height : 1080) != 0) return -1;
     {
         std::lock_guard<std::mutex> guard(g_state.lock);
+        g_state.paired_clients_path = pin_keyfile.empty() ? "" : pin_keyfile + ".clients";
+        g_state.pin.clear();
         g_state.offered_width = g_state.offered_height = 0;
     }
 
@@ -466,8 +499,7 @@ extern "C" int cast_start(const cast_config_t *config) {
     raop_set_log_level(raop, config->log_level > 0 ? config->log_level : LOGGER_INFO);
 
     /* nohold = 1: a new client may take over the display from an old one */
-    if (raop_init2(raop, 1, mac_str,
-                   (config->keyfile && *config->keyfile) ? config->keyfile : nullptr) != 0) {
+    if (raop_init2(raop, 1, mac_str, keyfile) != 0) {
         cast_notify_log(LOGGER_ERR, "raop_init2 failed (pairing key / http daemon)");
         raop_destroy(raop);
         return -3;
@@ -487,9 +519,8 @@ extern "C" int cast_start(const cast_config_t *config) {
     }
     raop_set_plist(raop, "overscanned", config->overscanned ? 1 : 0);
     audio_renderer_set_enabled(config->audio_enabled);
-    if (config->pin > 0) {
-        raop_set_plist(raop, "pin", config->pin);
-    }
+    if (config->pin == ACCESS_PAIRED) raop_set_plist(raop, "pin", 1);
+    if (config->pin == ACCESS_SESSION_CODE) raop_set_plist(raop, "sessionPassword", 1);
 
     unsigned short tcp[2] = { 0, 0 };
     unsigned short udp[3] = { 0, 0, 0 };
@@ -518,7 +549,7 @@ extern "C" int cast_start(const cast_config_t *config) {
     int dnssd_error = 0;
     dnssd_t *dnssd = dnssd_init(requested_name, (int) strlen(requested_name),
                                 (const char *) host_get_mac_address(&mac_len), mac_len,
-                                (unsigned char) (config->pin > 0 ? 1 : 0), &dnssd_error);
+                                (unsigned char) (config->pin == ACCESS_SESSION_CODE ? 3 : config->pin), &dnssd_error);
     if (!dnssd) {
         cast_notify_log(LOGGER_ERR, "dnssd_init failed");
         raop_stop_httpd(raop);
@@ -551,7 +582,7 @@ extern "C" int cast_start(const cast_config_t *config) {
     dnssd_set_airplay_features(dnssd, 22, 1);  /* auth type 4: FairPlay */
     dnssd_set_airplay_features(dnssd, 23, 0);  /* no RSA auth */
     dnssd_set_airplay_features(dnssd, 26, 0);  /* no unified advertiser */
-    dnssd_set_airplay_features(dnssd, 27, 1);  /* legacy pairing */
+    dnssd_set_airplay_features(dnssd, 27, config->pin != ACCESS_SESSION_CODE);  /* legacy pairing */
     dnssd_set_airplay_features(dnssd, 28, 1);
     dnssd_set_airplay_features(dnssd, 30, 1);  /* RAOP support */
     dnssd_set_airplay_features(dnssd, 42, config->h265 ? 1 : 0);   /* screen multi-codec (HEVC) */
@@ -598,6 +629,8 @@ extern "C" void cast_stop(void) {
         g_state.raop = nullptr;
         g_state.dnssd = nullptr;
         g_state.running = false;
+        g_state.pin.clear();
+        g_state.paired_clients_path.clear();
         g_state.open_connections = 0;
         g_state.width = g_state.height = g_state.codec = 0;
         g_state.offered_width = g_state.offered_height = 0;
@@ -618,6 +651,14 @@ extern "C" void cast_stop(void) {
        interrupted, which plays nothing while video keeps working. */
     audio_renderer_destroy();
     cast_notify_mirror_running(0);
+}
+
+extern "C" int cast_copy_pairing_pin(char out[5]) {
+    if (!out) return 0;
+    std::lock_guard<std::mutex> guard(g_state.lock);
+    if (!g_state.running || pin_monotonic_seconds() >= g_state.pin_deadline) g_state.pin.clear();
+    snprintf(out, 5, "%s", g_state.pin.c_str());
+    return out[0] != 0;
 }
 
 extern "C" int cast_is_running(void) {
@@ -652,6 +693,14 @@ extern "C" void cast_copy_service_name(char name[CAST_SERVICE_NAME_CAPACITY]) {
 extern "C" int cast_get_http_port(void) {
     std::lock_guard<std::mutex> guard(g_state.lock);
     return g_state.http_port;
+}
+
+extern "C" int cast_get_discovery(char advertised_name[CAST_SERVICE_NAME_CAPACITY]) {
+    std::lock_guard<std::mutex> guard(g_state.lock);
+    const char *name = nullptr;
+    int state = dnssd_get_discovery(g_state.dnssd, &name);
+    snprintf(advertised_name, CAST_SERVICE_NAME_CAPACITY, "%s", name ? name : "");
+    return state;
 }
 
 extern "C" void cast_get_stats(int *connections, int *video_frames, int *audio_frames,

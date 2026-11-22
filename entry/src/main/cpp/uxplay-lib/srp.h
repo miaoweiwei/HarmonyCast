@@ -198,7 +198,7 @@ void                  srp_verifier_verify_session( struct SRPVerifier * ver,
  * breaks compatibility with previous versions of the csrp library but is recommended
  * for new code. 
  */
-#if 0   /*begin removed section 4 */
+#ifdef FLOWCAST_TEST_SRP_CLIENT
 struct SRPUser *      srp_user_new( SRP_HashAlgorithm alg, SRP_NGType ng_type, const char * username,
                                     const unsigned char * bytes_password, int len_password,
                                     const char * n_hex, const char * g_hex,

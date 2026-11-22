@@ -14,12 +14,13 @@ import libentry from "libentry.so";
 import { picker, fileIo } from "@kit.CoreFileKit";
 import { detectDisplayModes, DisplayMode } from "../services/DisplayModes";
 import { diagnostics } from "../services/Diagnostics";
-import { panelVisible, sessionPhase, serviceText } from "../services/ReceiverPanel";
+import { pairingModeFromSetting, discoveryStatus, panelVisible, sessionPhase, serviceText } from "../services/ReceiverPanel";
 import { ReceiverName } from "../services/ReceiverName";
 import { receiverRuntime } from "../services/ReceiverRuntime";
 
 const TAG: string = "HarmonyCast";
 const DOMAIN: number = 0x0001;
+const PAIRING_MODES: string[] = ["关闭", "首次连接输码", "每次连接都输码"];
 const PREF_NAME: string = "harmonycast_settings";
 
 @Entry
@@ -28,6 +29,7 @@ struct Index {
   @State receiverPhase: string = "STOPPED";
   @State statusText: string = "就绪";
   @State serviceName: string = "";
+  @State discoveryState: number = 0;
   @State frameCount: number = 0;
   @State decodedCount: number = 0;
   @State lastWidth: number = 0;
@@ -47,6 +49,10 @@ struct Index {
    * take priority; rotating the window never changes the advertised session. */
   @State surfaceAspect: number = 16 / 9;
   @State audioEnabled: boolean = true;
+  @State pinMode: number = 0;
+  @State pairingPin: string = "";
+  @State savingPin: boolean = false;
+  private pinPolicyLoaded: boolean = false;
   @State resMode: string = "maximum";
   @State resChoices: DisplayMode[] = [];
   @State maxFps: number = 30;
@@ -116,6 +122,7 @@ struct Index {
   }
 
   private async initAndStart(): Promise<void> {
+    this.pinPolicyLoaded = false;
     await this.loadPrefs();
     this.startReceiver();
   }
@@ -173,6 +180,11 @@ struct Index {
   private async loadPrefs(): Promise<void> {
     try {
       this.pref = await preferences.getPreferences(getContext(this), PREF_NAME);
+      const previous = await this.pref.get("requirePin", false);
+      const policy = await this.pref.get("pinMode", previous);
+      if (typeof policy !== "number" && typeof policy !== "boolean") throw new Error("配对设置无效");
+      this.pinMode = pairingModeFromSetting(policy as number | boolean);
+      this.pinPolicyLoaded = true;
       this.audioEnabled = await this.pref.get("audioEnabled", true) as boolean;
       this.resMode = await this.pref.get("resMode", "maximum") as string;
       this.receiverMac = await this.pref.get("receiverMac", "") as string;
@@ -258,7 +270,7 @@ struct Index {
   }
 
   private sessionStatus(): string {
-    if (this.receiverPhase === "WAITING") return "等待连接";
+    if (this.receiverPhase === "WAITING") return discoveryStatus(this.discoveryState);
     if (this.receiverPhase === "MIRRORING") return "正在投屏";
     if (this.receiverPhase === "CONNECTED") return this.clientName ? "已连接：" + this.clientName : "正在连接";
     return this.statusText;
@@ -311,6 +323,11 @@ struct Index {
   }
 
   private startReceiver(): void {
+    if (!this.pinPolicyLoaded || this.savingPin) {
+      this.statusText = "暂时无法读取连接配对设置，请重试";
+      return;
+    }
+    if (this.receiverPhase !== "STOPPED") return;
     hilog.info(0x0001, "HarmonyCast", "startReceiver clicked");
     /* Pin the advertised mode for this session. Viewport changes are local only;
      * XComponent stays mounted and onLoad rebinds if ArkUI replaces its surface. */
@@ -351,12 +368,13 @@ struct Index {
       maxFps: this.maxFps,
       h265: this.supportsHevc ? 1 : 0,
       audioEnabled: this.audioEnabled ? 1 : 0,
+      pin: this.pinMode,
       logLevel: 2
     });
     hilog.info(0x0001, "HarmonyCast", "libentry.start returned " + rc);
     if (rc === 0) {
       this.receiverPhase = "WAITING";
-      this.serviceName = libentry.getServiceName();
+      this.refreshDiscovery();
       this.pushLog("started " + advertised.w + "x" + advertised.h + " audio=" + (this.audioEnabled ? "on" : "off"));
       this.startStatsTimer();
     } else {
@@ -367,6 +385,7 @@ struct Index {
 
   private stopReceiver(): void {
     this.receiverPhase = "STOPPED";
+    this.pairingPin = "";
     this.uiVisible = true;
     receiverRuntime.lifecycle.setActive(false);
     libentry.stop();
@@ -385,6 +404,37 @@ struct Index {
     this.nativeMessage = "";
     this.lastNativeCompletedId = 0;
     this.pushLog("用户停止接收");
+  }
+
+  private choosePairing(): void {
+    this.getUIContext().getPromptAction().showActionMenu({
+      title: "连接配对码",
+      buttons: [{ text: PAIRING_MODES[0], color: "#2F6FED" },
+        { text: PAIRING_MODES[1], color: "#2F6FED" }, { text: PAIRING_MODES[2], color: "#2F6FED" }]
+    }).then((selection) => {
+      if (selection.index >= 0 && selection.index < PAIRING_MODES.length) this.setPairingMode(selection.index);
+    }).catch(() => {});
+  }
+
+  private async setPairingMode(next: number): Promise<void> {
+    if (next === this.pinMode) return;
+    if (this.savingPin || !this.pinPolicyLoaded || !this.pref || libentry.getStats().connections > 0) return;
+    const restart = this.receiverPhase !== "STOPPED";
+    this.savingPin = true;
+    if (restart) this.stopReceiver();
+    try {
+      await this.pref.put("pinMode", next);
+      await this.pref.flush();
+      this.pinMode = next;
+    } catch (_) {
+      this.pinPolicyLoaded = false;
+      this.statusText = "配对设置保存失败，请重新启动接收";
+      this.getUIContext().getPromptAction().showToast({ message: this.statusText });
+      return;
+    } finally {
+      this.savingPin = false;
+    }
+    if (restart) this.startReceiver();
   }
 
   private selectResolution(mode: string): void {
@@ -436,7 +486,8 @@ struct Index {
     this.getUIContext().getPromptAction().showDialog({
       title: "断开并应用分辨率？",
       message: "目标 " + this.requestedWidth + " x " + this.requestedHeight +
-        "。当前投屏将断开，请在 Mac 的屏幕镜像中重新选择“" + this.serviceName + "”。实际接收尺寸由发送端协商决定。",
+        "。当前投屏将断开，请在 Mac 的屏幕镜像中重新选择" +
+        (this.serviceName ? "“" + this.serviceName + "”" : "本设备") + "。实际接收尺寸由发送端协商决定。",
       buttons: [{ text: "取消", color: "#999999" }, { text: "断开并应用", color: "#2F6FED" }]
     }).then((result) => {
       if (result.index === 1 && this.receiverPhase !== "STOPPED" && this.connCount > 0) {
@@ -448,6 +499,12 @@ struct Index {
     });
   }
 
+  private refreshDiscovery(): void {
+    const discovery = libentry.getDiscovery();
+    this.discoveryState = discovery.state;
+    this.serviceName = discovery.advertisedName;
+  }
+
   private startStatsTimer(): void {
     if (this.timer >= 0) {
       clearInterval(this.timer);
@@ -455,8 +512,9 @@ struct Index {
     this.timer = setInterval(() => {
       const stats: libentry.CastStats = libentry.getStats();
       if (this.receiverPhase !== "STOPPED") {
-        this.serviceName = libentry.getServiceName();
+        this.refreshDiscovery();
       }
+      this.pairingPin = this.pinMode !== 0 && this.receiverPhase !== "STOPPED" ? libentry.getPairingPin() : "";
       diagnostics.sample(stats, Date.now());
       this.diagnosticSummary = diagnostics.describe(receiverRuntime.lifecycle.state);
       this.diagnosticEvents = diagnostics.events.slice().reverse();
@@ -533,6 +591,16 @@ struct Index {
   @Builder
   settingsPanel() {
     Column({ space: 10 }) {
+      Button("连接配对码 · " + PAIRING_MODES[this.pinMode])
+        .backgroundColor(this.pinMode !== 0 ? "#2F6FED" : "#33FFFFFF")
+        .enabled(this.pinPolicyLoaded && !this.savingPin && this.connCount === 0)
+        .onClick(() => this.choosePairing())
+      Text(this.connCount > 0 ? "断开投屏后可更改配对设置。" :
+        this.pinMode === 2 ? "每次开始投屏，都需在发送设备上输入本机显示的新四位码。" :
+        this.pinMode === 1 ? "首次连接时输入四位码，已配对的设备可直接重连。" : "同一局域网的设备可直接投屏。")
+        .fontSize(12)
+        .fontColor("#AAAAAA")
+        .width("100%")
       Row({ space: 12 }) {
         Text("播放投屏声音")
           .fontSize(15)
@@ -680,8 +748,8 @@ struct Index {
             Flex({ wrap: FlexWrap.Wrap }) {
               Button("启动接收")
                 .margin({ right: 8, bottom: 8 })
-                .onClick(() => this.startReceiver())
-                .enabled(this.receiverPhase === "STOPPED")
+                .onClick(() => this.initAndStart())
+                .enabled(this.receiverPhase === "STOPPED" && !this.savingPin)
               Button("停止")
                 .margin({ right: 8, bottom: 8 })
                 .onClick(() => this.stopReceiver())
@@ -700,6 +768,15 @@ struct Index {
                 })
             }
 
+            if (this.pairingPin.length === 4) {
+              Text("AirPlay 配对码  " + this.pairingPin)
+                .fontSize(32)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(Color.White)
+              Text("在发起屏幕镜像的设备上输入此码。")
+                .fontSize(14)
+                .fontColor("#DDDDDD")
+            }
             if (this.settingsVisible) {
               this.settingsPanel()
             }
@@ -744,6 +821,12 @@ struct Index {
         }
         .width("100%")
         .height("100%")
+      } else if (this.pairingPin.length === 4) {
+        Text("AirPlay 配对码  " + this.pairingPin)
+          .padding(16)
+          .fontSize(32)
+          .fontColor(Color.White)
+          .backgroundColor("#DD17191E")
       }
     }
     .width("100%")

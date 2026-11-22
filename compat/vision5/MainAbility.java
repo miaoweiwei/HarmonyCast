@@ -40,6 +40,7 @@ import ohos.agp.window.service.Display;
 import ohos.agp.window.service.Window;
 import ohos.agp.window.service.WindowManager.LayoutConfig;
 import ohos.agp.window.dialog.CommonDialog;
+import ohos.agp.window.dialog.ListDialog;
 import ohos.agp.window.dialog.IDialog;
 import ohos.multimodalinput.event.KeyEvent;
 import ohos.data.DatabaseHelper;
@@ -59,8 +60,11 @@ public final class MainAbility extends Ability {
     private Image picture;
     private Text status;
     private Text service;
-    private String advertisedName = "";
     private Text metrics;
+    private Text pairingCode;
+    private Button pairingButton;
+    private static final String[] PAIRING_MODES = {"关闭", "首次连接输码", "每次连接都输码"};
+    private volatile int pinMode;
     private Text resolutionInfo;
     private Text negotiationInfo;
     private Text diagnosticInfo;
@@ -97,7 +101,8 @@ public final class MainAbility extends Ability {
         boolean ready, busy;
         int completedId, status;
         int clients, videoFrames, audioFrames;
-        String serviceName;
+        int discoveryState;
+        String serviceName = "";
 
         static Stats read(DataInputStream input) throws IOException {
             Stats stats = new Stats();
@@ -232,6 +237,8 @@ public final class MainAbility extends Ability {
         modes = TvDisplayModes.detect(screenWidth, screenHeight, display == null ? 30f : display.getRefreshRate());
         target = modes.resolve(preferences.getString("resMode", "auto"));
         audioEnabled = preferences.getBoolean("audioEnabled", true);
+        pinMode = preferences.getInt("pinMode", preferences.getBoolean("requirePin", false) ? 1 : 0);
+        if (pinMode < 0 || pinMode >= PAIRING_MODES.length) pinMode = 2;
         fill = preferences.getBoolean("fillScreen", false);
 
         StackLayout root = new StackLayout(this);
@@ -261,6 +268,8 @@ public final class MainAbility extends Ability {
         status.setPadding(px(14), 0, 0, 0);
         header.addComponent(status, new DirectionalLayout.LayoutConfig(WRAP, WRAP));
 
+        pairingCode = line(panel, "", 28);
+        pairingCode.setVisibility(Component.HIDE);
         DirectionalLayout controls = row(panel);
         startButton = button(controls, "启动接收", this::startReceiver);
         stopButton = button(controls, "停止", this::stopFromPanel);
@@ -297,6 +306,7 @@ public final class MainAbility extends Ability {
         DirectionalLayout negotiate = row(settingsPane);
         liveButton = button(negotiate, "原生协商（不断开）", this::negotiate);
         reconnectButton = button(negotiate, "重连应用", this::confirmReconnect);
+        pairingButton = button(negotiate, "连接配对码", this::choosePairing);
         DirectionalLayout playback = row(settingsPane);
         audioButton = button(playback, "投屏声音", this::toggleAudio);
         fitButton = button(playback, "等比适配", () -> changeFit(false));
@@ -469,6 +479,8 @@ public final class MainAbility extends Ability {
         for (Map.Entry<TvDisplayModes.Mode, Button> entry : modeButtons.entrySet()) {
             style(entry.getValue(), entry.getKey() == target);
         }
+        pairingButton.setText("连接配对码  " + PAIRING_MODES[pinMode]);
+        style(pairingButton, pinMode != 0);
         audioButton.setText(audioEnabled ? "投屏声音  开" : "投屏声音  关");
         style(audioButton, audioEnabled);
         style(fitButton, !fill);
@@ -490,10 +502,14 @@ public final class MainAbility extends Ability {
     private void refresh() {
         boolean homePane = settingsPane.getVisibility() != Component.VISIBLE &&
             diagnosticsPane.getVisibility() != Component.VISIBLE;
-        String serviceText = TvStandby.serviceText(advertisedName, starting && !closing,
+        if (starting && !closing && bridge != null && connections == 0 && !showingVideo) {
+            status.setText(TvStandby.discoveryStatus(stats.discoveryState));
+        }
+        String serviceText = TvStandby.serviceText(stats.serviceName, starting && !closing ? stats.discoveryState : 0,
             connections > 0 || showingVideo, homePane);
         if (!serviceText.equals(service.getText())) service.setText(serviceText);
         service.setVisibility(serviceText.isEmpty() ? Component.HIDE : Component.VISIBLE);
+        enable(pairingButton, !starting || (!closing && bridge != null && connections == 0 && !showingVideo));
         enable(hidePanelButton, showingVideo);
         metrics.setText("连接数 " + connections + "   帧 " + stats.videoFrames + "   解码 " + decoded +
             (pictureWidth > 0 ? "   实际接收 " + dimensions(pictureWidth, pictureHeight) : ""));
@@ -562,6 +578,42 @@ public final class MainAbility extends Ability {
             }
         });
         dialog.show();
+    }
+
+    private void choosePairing() {
+        ListDialog dialog = new ListDialog(this, ListDialog.SINGLE);
+        dialog.setTitleText("连接配对码");
+        dialog.setSingleSelectItems(PAIRING_MODES, pinMode);
+        dialog.setOnSingleSelectListener((d, index) -> {
+            d.destroy();
+            if (index >= 0 && index < PAIRING_MODES.length && index != pinMode) setPairingMode(index);
+        });
+        dialog.show();
+    }
+
+    private void setPairingMode(int next) {
+        if (starting && (closing || bridge == null || connections > 0 || showingVideo)) return;
+        if (!preferences.putInt("pinMode", next).flushSync()) {
+            preferences.putInt("pinMode", pinMode);
+            CommonDialog warning = new CommonDialog(this);
+            warning.setTitleText("无法保存配对设置");
+            warning.setContentText("请检查设备存储后重试。");
+            warning.setButton(IDialog.BUTTON1, "关闭", (dialog, index) -> dialog.destroy());
+            warning.show();
+            return;
+        }
+        pinMode = next;
+        updateSelection();
+        if (starting) {
+            restartRequested = true;
+            stopFromPanel();
+        }
+    }
+
+    private void showPairingCode(String code) {
+        if (!code.isEmpty() && panel.getVisibility() != Component.VISIBLE) setPanelVisible(true);
+        pairingCode.setText(code.isEmpty() ? "" : "AirPlay 配对码  " + code + "    请在投屏设备上输入");
+        pairingCode.setVisibility(code.isEmpty() ? Component.HIDE : Component.VISIBLE);
     }
 
     private void toggleAudio() {
@@ -682,7 +734,7 @@ public final class MainAbility extends Ability {
 
     private void pollStats(Socket client) {
         if (client != bridge || closing || destroyed) return;
-        command(4, 1, 0); // Request the current DNS-SD name with this stats snapshot.
+        command(4, 1, pinMode != 0 ? 1 : 0); // Request the current DNS-SD name with this stats snapshot.
         getUITaskDispatcher().delayDispatch(() -> pollStats(client), 1000);
     }
 
@@ -740,7 +792,7 @@ public final class MainAbility extends Ability {
             ProcessBuilder builder = new ProcessBuilder(executable().getAbsolutePath(),
                 Integer.toString(server.getLocalPort()), key.getAbsolutePath(), TvDeviceName.read(this, nameSetting), receiverId(),
                 Integer.toString(initial.width), Integer.toString(initial.height), audioEnabled ? "1" : "0",
-                Integer.toString(modes.maxFps));
+                Integer.toString(modes.maxFps), Integer.toString(pinMode));
             builder.redirectErrorStream(true).redirectOutput(new File(getCacheDir(), "receiver.log"));
             core = builder.start();
             if (closing) return;
@@ -753,16 +805,14 @@ public final class MainAbility extends Ability {
                 int port = input.readInt();
                 int length = input.readInt();
                 if (port <= 0 || length <= 0 || length > 63) throw new IOException("无效的接收器状态");
-                byte[] nameBytes = new byte[length];
-                input.readFully(nameBytes);
-                String name = new String(nameBytes, StandardCharsets.UTF_8);
+                // The launch handshake includes the configured name, even when offline.
+                // Only the stats reply carries a confirmed publication.
+                input.readFully(new byte[length]);
                 client.setSoTimeout(0);
                 getUITaskDispatcher().asyncDispatch(() -> {
                     if (closing || destroyed) return;
                     if (bridge != client) return;
                     diagnostics.event("接收器就绪");
-                    status.setText("等待连接");
-                    advertisedName = name;
                     refresh();
                     stopButton.requestFocus();
                     command(1, target.width, target.height);
@@ -796,10 +846,10 @@ public final class MainAbility extends Ability {
             getUITaskDispatcher().asyncDispatch(() -> {
                 starting = false;
                 if (destroyed) return;
+                showPairingCode("");
                 connections = decoded = videoWidth = videoHeight = 0;
                 stats = new Stats();
                 nativePending = false;
-                advertisedName = "";
                 diagnostics.event(finished.equals("已停止") ? "接收已停止" : "接收失败");
                 syncScreenOn();
                 clearPicture();
@@ -822,6 +872,7 @@ public final class MainAbility extends Ability {
         long timestamp = input.readLong();
         if (length == -1) {
             Stats snapshot = Stats.read(input);
+            snapshot.discoveryState = width;
             Socket client = bridge;
             getUITaskDispatcher().asyncDispatch(() -> {
                 if (destroyed || closing || bridge != client) return;
@@ -838,7 +889,6 @@ public final class MainAbility extends Ability {
                     return;
                 }
                 stats = snapshot;
-                if (snapshot.serviceName != null) advertisedName = snapshot.serviceName;
                 if (connections != snapshot.clients) {
                     connections = snapshot.clients;
                     syncScreenOn();
@@ -859,6 +909,14 @@ public final class MainAbility extends Ability {
         }
         if (length == -3) {
             audio.flush();
+            return;
+        }
+        if (length == -5) {
+            String code = TvPairing.readCode(input, width);
+            Socket client = bridge;
+            getUITaskDispatcher().asyncDispatch(() -> {
+                if (pinMode != 0 && !closing && !destroyed && client == bridge) showPairingCode(code);
+            });
             return;
         }
         if (length == -4) {
@@ -892,7 +950,6 @@ public final class MainAbility extends Ability {
                     negotiationResult = "";
                     stats = new Stats();
                     clearPicture();
-                    status.setText("等待连接");
                 } else if (!showingVideo) {
                     status.setText("发送端已连接");
                 }
@@ -1156,6 +1213,7 @@ public final class MainAbility extends Ability {
 
     private void stopFromPanel() {
         if (!starting || closing) return;
+        showPairingCode("");
         status.setText("正在停止");
         enable(stopButton, false);
         stopReceiver();

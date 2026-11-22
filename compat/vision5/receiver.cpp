@@ -55,8 +55,8 @@ void send_stats(bool include_name) {
     airplay_event_status_t events{};
     airplay_events_get_status(&events);
     char name[CAST_SERVICE_NAME_CAPACITY] = {};
-    if (include_name) cast_copy_service_name(name);
-    const auto name_length = static_cast<uint32_t>(std::strlen(name));
+    const int discovery_state = cast_get_discovery(name);
+    const auto name_length = include_name ? static_cast<uint32_t>(std::strlen(name)) : 0U;
     uint32_t values[] = {
         static_cast<uint32_t>(requested_w), static_cast<uint32_t>(requested_h),
         static_cast<uint32_t>(offered_w), static_cast<uint32_t>(offered_h),
@@ -66,9 +66,16 @@ void send_stats(bool include_name) {
     };
     for (auto &value : values) value = htonl(value);
     std::lock_guard<std::mutex> lock(bridge_lock);
-    if (send_header(-1, 0, 0) && send_bytes(values, sizeof(values)) && name_length > 0) {
+    if (send_header(-1, discovery_state, 0) && send_bytes(values, sizeof(values)) && name_length > 0) {
         send_bytes(name, name_length);
     }
+}
+
+void send_pairing_pin() {
+    char pin[5] = {};
+    const size_t length = cast_copy_pairing_pin(pin) ? 4 : 0;
+    std::lock_guard<std::mutex> lock(bridge_lock);
+    if (send_header(-5, static_cast<int>(length), 0) && length) send_bytes(pin, length);
 }
 
 void handle_controls() {
@@ -98,6 +105,7 @@ void handle_controls() {
             break;
         case 4:
             send_stats(x == 1);
+            if (y == 1) send_pairing_pin();
             break;
         default:
             return;
@@ -146,7 +154,7 @@ void cast_notify_log(int level, const char *message) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 8 && argc != 9) return 2;
+    if (argc < 8 || argc > 10) return 2;
     cast_config_t config{};
     config.keyfile = argv[2];
     config.name = argv[3];
@@ -157,7 +165,11 @@ int main(int argc, char **argv) {
     config.audio_enabled = std::atoi(argv[7]) != 0;
     // The shared AirPlay display profile caps targets above 1080p at 30 fps
     // for both initial negotiation and live changes. The TV panel runs at 60 Hz.
-    config.max_fps = argc == 9 && std::strcmp(argv[8], "60") == 0 ? 60 : 30;
+    if (argc == 10) {
+        if (std::strlen(argv[9]) != 1 || argv[9][0] < '0' || argv[9][0] > '2') return 2;
+        config.pin = argv[9][0] - '0';
+    }
+    config.max_fps = argc >= 9 && std::strcmp(argv[8], "60") == 0 ? 60 : 30;
     config.refresh_rate = config.max_fps;
     config.log_level = 4;
 

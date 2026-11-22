@@ -7,6 +7,7 @@
 """
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -44,14 +45,11 @@ def dump_layout(hdc, serial, tmp_dir):
     return json.loads(local.read_text(encoding='utf-8'))
 
 
-def nodes(tree, current_attrs=None):
-    """展开 ArkUI dump 的 attributes 嵌套结构。"""
-    for item in tree:
-        attrs = dict(current_attrs or {})
-        attrs.update({k: v for k, v in item.items() if k != 'children'})
-        yield attrs
-        for child in item.get('children') or []:
-            yield from nodes([child], attrs)
+def nodes(tree):
+    """Support both flat legacy nodes and the current attributes/children tree."""
+    for item in tree if isinstance(tree, list) else [tree]:
+        yield item.get('attributes', item)
+        yield from nodes(item.get('children') or [])
 
 
 def find(tree, **want):
@@ -64,7 +62,14 @@ def find(tree, **want):
 
 def center(attrs):
     box = attrs.get('bounds') or {}
-    return (int(box['left'] + box['right']) // 2, int(box['top'] + box['bottom']) // 2)
+    if isinstance(box, str):
+        match = re.fullmatch(r'\[(-?\d+),\s*(-?\d+)\]\[(-?\d+),\s*(-?\d+)\]', box)
+        if not match:
+            raise SystemExit('unrecognized UI bounds')
+        left, top, right, bottom = map(int, match.groups())
+    else:
+        left, top, right, bottom = (int(box[k]) for k in ('left', 'top', 'right', 'bottom'))
+    return (left + right) // 2, (top + bottom) // 2
 
 
 def main(argv=None):

@@ -87,6 +87,12 @@ export const requestDisplayUpdate: (width: number, height: number) => number;
 export const isRunning: () => boolean;
 export const getStats: () => CastStats;
 export const getServiceName: () => string;
+export interface DiscoverySnapshot {
+  state: number;
+  advertisedName: string;
+}
+export const getDiscovery: () => DiscoverySnapshot;
+export const getPairingPin: () => string;
 export const getHttpPort: () => number;
 export const setSurface: (surfaceId: number) => number;
 export const setCallbacks: (callbacks: CastCallbacks) => void;

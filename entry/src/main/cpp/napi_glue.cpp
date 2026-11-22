@@ -344,8 +344,8 @@ extern "C" void cast_notify_client(const char *name, const char *model, const ch
     post_event(p);
 }
 
-extern "C" void cast_notify_pin(const char *pin) {
-    (void) pin;   /* unused: pairing is password-free */
+extern "C" void cast_notify_pin(const char *) {
+    // ArkUI reads the current challenge on its UI timer, including expiry.
 }
 
 extern "C" void cast_notify_mirror_running(int running) {
@@ -560,10 +560,31 @@ static napi_value n_get_service_name(napi_env env, napi_callback_info info) {
     return out;
 }
 
+static napi_value n_get_pairing_pin(napi_env env, napi_callback_info) {
+    char pin[5] = {};
+    cast_copy_pairing_pin(pin);
+    napi_value out;
+    napi_create_string_utf8(env, pin, NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
 static napi_value n_get_http_port(napi_env env, napi_callback_info info) {
     (void) info;
     napi_value out;
     napi_create_int32(env, cast_get_http_port(), &out);
+    return out;
+}
+
+static napi_value n_get_discovery(napi_env env, napi_callback_info info) {
+    (void) info;
+    char advertised_name[CAST_SERVICE_NAME_CAPACITY];
+    int state = cast_get_discovery(advertised_name);
+    napi_value out, value;
+    napi_create_object(env, &out);
+    napi_create_int32(env, state, &value);
+    napi_set_named_property(env, out, "state", value);
+    napi_create_string_utf8(env, advertised_name, NAPI_AUTO_LENGTH, &value);
+    napi_set_named_property(env, out, "advertisedName", value);
     return out;
 }
 
@@ -728,6 +749,8 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "setDisplaySize", nullptr, n_set_display_size, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "requestDisplayUpdate", nullptr, n_request_display_update, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "getServiceName", nullptr, n_get_service_name, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "getDiscovery", nullptr, n_get_discovery, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "getPairingPin", nullptr, n_get_pairing_pin, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "getHttpPort", nullptr, n_get_http_port, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setSurface", nullptr, n_set_surface, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setCallbacks", nullptr, n_set_callbacks, nullptr, nullptr, nullptr, napi_default, nullptr },
