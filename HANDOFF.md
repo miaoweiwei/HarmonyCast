@@ -4,23 +4,24 @@
 
 ## 1. 环境
 
-- macOS + DevEco Studio（含 HarmonyOS Native SDK，本项目按 API 26 开发）与 HarmonyOS 设备。
-- Python 3.9+、Perl、make、Xcode Command Line Tools；主机 TS 回归需要 Node.js 24。
-- 构建所需的 `build-profile.json5`、`local.properties` 与签名材料**不在 Git**，需在本机用开发者账号重新配置。
+- 手机 Stage 工程以 HarmonyOS 6.0.2（API 22）为目标，最低 API 12。已分别用官方 API 22 和 API 26 工具链构建。Vision 5 使用独立的 API 8 FA 工程和 API 7 原生 SDK。[手机构建配置](build-profile.example.json5) · [电视构建说明](compat/vision5/README.md)
+- 下方 macOS 命令需要 DevEco Studio、Python 3.9+、Perl、make 和 Xcode Command Line Tools。主机 TypeScript 回归使用 Node.js 24。
+- 本地构建配置及签名材料由开发机保管。首次构建可复制仓库模板，真机签名再配置开发者账号。
 
-## 2. 首次构建
+## 2. 首次构建手机 HAP（macOS）
+
+先将 `JAVA_HOME` 设为当前 DevEco Studio 支持的 JDK。
 
 ```sh
 cp -n build-profile.example.json5 build-profile.json5
 export DEVECO_SDK_HOME="/Applications/DevEco-Studio.app/Contents/sdk"
 python3 tools/prepare_deps.py                     # OpenSSL 3.4.4 + FDK-AAC 2.0.3 进 .deps/
 "/Applications/DevEco-Studio.app/Contents/tools/ohpm/bin/ohpm" install --all
-rm -rf entry/build/default/intermediates/stripped_native_libs entry/build/default/outputs
-node /Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw.js \
+"/Applications/DevEco-Studio.app/Contents/tools/node/bin/node" "/Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw.js" \
   --mode module -p product=default -p module=entry@default assembleHap --no-daemon
 ```
 
-原生代码改动后必须清掉上面两个目录，否则可能打包旧的 `libentry.so`。签名成功后产物为 `entry/build/default/outputs/default/entry-default-signed.hap`；自签名包在零售设备上会被拒绝（`code:9568320 no signature file` / `code:9568257 fail to verify pkcs7 file`）。
+模板默认生成未签名 HAP。原生代码改动后，可比对包内 `libs/arm64-v8a/libentry.so` 与本次构建剥离符号后的原生库，确认打包版本。真机安装需要开发者账号签名及对应设备的调试授权，签名产物为 `entry/build/default/outputs/default/entry-default-signed.hap`。[构建记录](docs/STATUS.md)
 
 ## 3. 离线回归（改代码后每次必跑）
 
@@ -28,7 +29,7 @@ node /Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw.js \
 python3 tools/run_checks.py
 ```
 
-期望 25 项 Node 测试 + 音量自测 + 协议 TCP/plist + 3 个 C++ 检查全部通过。
+Linux 上完成全量验收请运行 `python3 tools/run_checks.py --require-all`。此模式遇到跳过项即失败，覆盖手机 N-API、电视回环收发及音频编解码。普通模式允许跳过依赖未就绪或平台不支持的检查。[主机依赖及运行说明](README.md#离线回归)
 
 ## 4. 真机操作
 
@@ -48,12 +49,12 @@ python3 tools/run_checks.py
 
 ## 6. 当前未完成
 
-- 事件通道 `POLLIN` 一律当关闭，未区分 EOF 与真实数据（问题与建议见[证据索引第 3 节](docs/EVIDENCE.md)）。
-- 智慧屏 5、iOS/iPadOS、HEVC 实流、IPv6/加密事件通道、锁屏后解锁重连、长期性能均未验证。
+- AirPlay 事件通道已区分 EOF、套接字错误和空闲时收到的数据。空闲时收到对端数据仍会关闭事件通道，尚待真机确认发送端是否依赖此类消息。[事件通道记录](docs/EVIDENCE.md#3-事件通道)
+- Vision 5 已验证 Mac 镜像、扩展桌面和 iPhone 13 镜像。当前候选包仍需在 Mate 80 Pro 复测退后台后断开、分屏继续接收及解锁后重连，在 Vision 5 复测换网重连。iPad、真实发送端到手机的 HEVC 投屏、IPv6 与加密事件通道、长期性能仍待验证。[机型与版本记录](docs/STATUS.md)
 - 上架前的依赖许可（UxPlay GPLv3 + FDK-AAC）与发行签名未解决。
 
 ## 7. 改动与提交习惯
 
-- 提交前跑 `git status --short`、`python3 tools/run_checks.py`、`git diff --check`。
+- 提交前检查 `git status --short`、`git diff --check`，并按第 3 节运行回归，记录跳过项。
 - 不要提交 `validation/` 原始资料、`*.hap`、签名材料、`build-profile.json5`、`local.properties`。
 - 结论要区分“回执成功”与“实际尺寸/听感”，未知原因直接写未知。

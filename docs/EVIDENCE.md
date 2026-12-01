@@ -1,21 +1,12 @@
 # 证据索引：做过哪些测试、结果与未解决问题
 
-更新：2026-11-20。本索引只列结论与可复跑入口。**原始报告、设备日志、截图和签名安装包留在本机 `validation/`（已被 Git 忽略，标为“仅本机”）**，仓库不发布这些含设备信息的原始资料。
+本索引于 2026-12-01 更新。原始报告、设备日志、截图和签名安装包保存在测试开发机的 `validation/` 目录，该目录已被 Git 忽略。仓库保存分机型结论和可复跑的检查入口。
 
-环境：接收端华为 Mate80 Pro / HarmonyOS 7 / API 26；发送端 macOS 26.6.2（原生 AirPlay，无 Mac 配套程序）；网络为手机热点；签名使用开发者账号的设备授权调试证书。
+11 月 19–20 日的手机测试使用 Mate80 Pro（HarmonyOS 7 / API 26）接收 macOS 26.6.2 的原生 AirPlay。设备使用手机热点及开发者账号的设备授权调试证书。
 
-## 1. 主机离线回归（可在任意开发机复跑）
+## 1. 主机离线回归
 
-`python3 tools/run_checks.py` 一次跑完：
-
-| 覆盖 | 规模 | 说明 |
-| --- | --- | --- |
-| 生命周期/任务 ID/窗口亮屏/诊断脱敏（`tools/test_lifecycle.ts`、`tools/test_receiver_runtime.ts`） | 25 项 | Node 24 `--experimental-strip-types --test`，加载真实状态机与 SDK 替身 |
-| 音量协议（`tools/verify_airplay_volume.py --selftest`） | 10 个用例 + 失败恢复 | 夹紧、mute、非有限值、`/info` 短 plist 分支 |
-| 原生事件 TCP/显示快照（`tools/test_airplay_events.py`） | 4K30→1080p→4K30、竖屏/1440p、两种请求顺序 | 本机 loopback，不接触真机 |
-| 音频静音、显示请求、可见尺寸（`tools/test_*.cpp`） | 3 个 C++ 程序 | 用 SDK 头文件与真实回调实现 |
-
-结论：25 项与全部协议检查通过。局限：SDK 用替身，不能代替真实后台授权、硬件解码、文件保存或听感。
+`python3 tools/run_checks.py` 执行当前平台支持的检查。Linux 全量验收使用 `python3 tools/run_checks.py --require-all`，任何跳过项都会导致失败。覆盖范围包括手机生命周期与诊断导出、原生回调、电视接收器的 TCP 回环连接和音频编解码。主机回归中的系统授权、窗口和硬件解码回调使用替身。设备上的真实表现见下一节。[主机依赖及运行说明](../README.md#离线回归) · [构建与回归记录](STATUS.md)
 
 ## 2. 真机分项验收（历史结果，不可在仓库复现）
 
@@ -27,19 +18,21 @@
 | 主动分辨率协商 | 原生 `updateDisplayInfo` 收到真实 1080p/1440p/4K 码流；同一控制 owner 多轮切换 | `validation/native-airplay-2026-11-19/REPORT.md` |
 | 4K 回切稳定性 | 首次握手与热切换统一为高像素最高 30fps；初连 + 三轮 1080p→4K + 1440p→4K 均达目标尺寸 | `validation/display-2026-11-20/REPORT.md` |
 | 生命周期/亮屏/诊断 | 真实任务 ID、窗口亮屏读回、文件选择器导出并回读脱敏 JSON | `validation/lifecycle-2026-11-19/REPORT.md` |
-| 后台约 31 秒中断 | 判定为系统后台冻结（`FROZEN_AFTER_ENTER_BG` + 视频服务 SuspendHandler），未改保活逻辑 | `validation/display-2026-11-20/REPORT.md` |
+| 旧版后台约 31 秒中断 | 系统记录 `FROZEN_AFTER_ENTER_BG`，随后视频服务执行 SuspendHandler。当前手机版本收到后台通知时会主动断开 | `validation/display-2026-11-20/REPORT.md` |
 | 异常状态与关闭诊断 | 释放失败保留所有权、亮屏读回、申请期通知合并；关闭原因/errno 有界脱敏 | `validation/fixes-2026-11-20/REPORT.md` |
 
-## 3. 已确认但未修复
+Vision 5（NYHS-360A）已安装 API 8 FA 签名调试包。macOS 13.7.7 验证了原生镜像和扩展桌面，4K 扩展桌面的输入为 3840 × 2160，电视应用窗口为 1920 × 1080。iPhone 13 原生镜像已验证，并有用户从 Mate 80 Pro 直接切换到电视、再次输码成功的记录。[分机型真机记录](STATUS.md)
 
-`validation/review-2026-11-20/REPORT.md`（基准 2f44a24）用故障注入复现了 3 项状态机缺陷，**已在 `2908c66` 修复**；该报告另有一项仍未处理：
+## 3. 事件通道
 
-- 事件通道把 `POLLIN/HUP/ERR/NVAL` 统一当成关闭，未用 `recv` 区分 EOF 与真实数据。loopback 发送语法完整的 RTSP `OPTIONS` 会把 `ready` 置 0（对端 `errno=54`）。历史后台断线的 `ECONNRESET` 与此行为相符，但**当时输入未知，不能宣称根因已定位**。当前只做了有界关闭诊断，没有吞掉未知字节。
+本机 `validation/review-2026-11-20/REPORT.md` 记录的三项状态机缺陷已在 `2908c66` 修复。评审还观察到空闲事件通道收到数据时会关闭。当前实现用 `recv(MSG_PEEK)` 查看最多 16 字节，区分 EOF、套接字错误和空闲输入。诊断对输入前缀仅记录长度及类型。TCP 回环回归覆盖 EOF、文本和二进制数据。空闲时收到未预期输入仍会关闭事件通道，真机上是否存在需要处理的此类消息仍待确认。[通道实现](../entry/src/main/cpp/airplay_events.cpp) · [回环用例](../tools/test_airplay_events.py)
+
+旧版 Mate 退后台时，系统冻结早于事件通道报错，当时收到的字节未知。[后台断线的时间顺序](STATUS.md#边界)
 
 ## 4. 未验证
 
-- 华为 Vision 智慧屏 5：安装格式、开发者访问、签名授权、API 能力全部未验证。
-- iOS/iPadOS 及 macOS 之外的通知发送端；HEVC 实流；IPv6 与加密事件通道。
-- 手动锁屏后的持续接收；长时间音视频同步、4K 长期帧率/温度/功耗；端到端延迟未测量。
-- 手机外放/耳机听感只在有限场景由用户口头确认，不是仪器测量。
-- 发行签名、UxPlay GPLv3 + FDK-AAC 组合许可与 AAC 专利（见 `README.md` Licensing）。
+- 当前候选包仍待真机复测手机退后台断开、保持分屏可见时继续接收、锁屏解锁后重新发现与投屏，以及电视断网恢复。[验收步骤](../tools/device/README.md)
+- iPad 等其他发送设备、真实发送端到手机的 HEVC 投屏、IPv6 与加密事件通道仍待实测。主机已验证 FFmpeg 生成的 HEVC 码流经过手机解码输入路径后可逐帧还原。[码流验证记录](STATUS.md)
+- 长时间音视频同步、4K 长期帧率、温度与功耗待测。现有延迟数据覆盖截图时间区间和合成器呈现，实体面板端到端延迟仍待测量。[逐帧取样记录](STATUS.md)
+- 手机外放与耳机听感仅有有限场景的用户反馈。
+- 发行签名、UxPlay GPLv3 与 FDK-AAC 组合许可、AAC 专利仍待发行前确认。[许可说明](../README.md#licensing)
