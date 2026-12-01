@@ -18,6 +18,12 @@ public final class TvStandbyTest {
         String active = TvStandby.serviceText(name, 3, true, true);
         assert active.contains(name) && !active.contains("屏幕镜像");
         assert TvStandby.serviceText(name, 3, false, false).equals(active); // Keep settings compact.
+        // Zero authenticated clients can also mean a sender is entering the PIN.
+        assert !TvStandby.idleForSettings(false, 0, 0, false);
+        assert !TvStandby.idleForSettings(true, 1, 0, false);
+        assert !TvStandby.idleForSettings(true, 0, 1, false);
+        assert !TvStandby.idleForSettings(true, 0, 0, true);
+        assert TvStandby.idleForSettings(true, 0, 0, false);
         assert TvStandby.panelVisible(false, false); // No video, including the first frame after connect.
         assert !TvStandby.panelVisible(false, true);
         assert TvStandby.panelVisible(true, true);

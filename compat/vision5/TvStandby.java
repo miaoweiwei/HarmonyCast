@@ -22,4 +22,8 @@ final class TvStandby {
     static boolean panelVisible(boolean requested, boolean showingVideo) {
         return requested || !showingVideo;
     }
+
+    static boolean idleForSettings(boolean nativeIdle, int reportedClients, int connections, boolean showingVideo) {
+        return nativeIdle && reportedClients == 0 && connections == 0 && !showingVideo;
+    }
 }

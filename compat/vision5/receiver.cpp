@@ -12,7 +12,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#ifdef __linux__
 #include <sys/prctl.h>
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -56,6 +58,7 @@ void send_stats(bool include_name) {
     airplay_events_get_status(&events);
     char name[CAST_SERVICE_NAME_CAPACITY] = {};
     const int discovery_state = cast_get_discovery(name);
+    const int idle_for_restart = cast_is_idle_for_restart();
     const auto name_length = include_name ? static_cast<uint32_t>(std::strlen(name)) : 0U;
     uint32_t values[] = {
         static_cast<uint32_t>(requested_w), static_cast<uint32_t>(requested_h),
@@ -66,7 +69,7 @@ void send_stats(bool include_name) {
     };
     for (auto &value : values) value = htonl(value);
     std::lock_guard<std::mutex> lock(bridge_lock);
-    if (send_header(-1, discovery_state, 0) && send_bytes(values, sizeof(values)) && name_length > 0) {
+    if (send_header(-1, discovery_state, idle_for_restart, events.session) && send_bytes(values, sizeof(values)) && name_length > 0) {
         send_bytes(name, name_length);
     }
 }
@@ -78,7 +81,7 @@ void send_pairing_pin() {
     if (send_header(-5, static_cast<int>(length), 0) && length) send_bytes(pin, length);
 }
 
-void handle_controls() {
+void handle_controls(const char *keyfile) {
     uint32_t words[3];
     while (true) {
         size_t received = 0;
@@ -107,6 +110,18 @@ void handle_controls() {
             send_stats(x == 1);
             if (y == 1) send_pairing_pin();
             break;
+        case 5: {
+            const int cleared = cast_clear_paired_devices(keyfile);
+            std::lock_guard<std::mutex> lock(bridge_lock);
+            send_header(-6, x, cleared);
+            break;
+        }
+        case 6: {
+            const int stopped = cast_stop_if_idle();
+            std::lock_guard<std::mutex> lock(bridge_lock);
+            send_header(-7, x, stopped);
+            break;
+        }
         default:
             return;
         }
@@ -173,7 +188,9 @@ int main(int argc, char **argv) {
     config.refresh_rate = config.max_fps;
     config.log_level = 4;
 
+#ifdef __linux__
     prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
     bridge_socket = socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in destination{};
     destination.sin_family = AF_INET;
@@ -192,7 +209,7 @@ int main(int argc, char **argv) {
         const uint32_t header[] = {htonl(cast_get_http_port()), htonl(length)};
         ready = send_bytes(header, sizeof(header)) && send_bytes(name, length);
     }
-    handle_controls();
+    handle_controls(config.keyfile);
     {
         std::lock_guard<std::mutex> lock(bridge_lock);
         ready = false;

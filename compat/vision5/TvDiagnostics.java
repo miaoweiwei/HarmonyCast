@@ -1,53 +1,119 @@
 package com.miaoweiwei.flowcast;
 
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.IOException;
-import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
-import java.text.SimpleDateFormat;
 import java.util.Date;
-import java.util.Locale;
+import java.util.Deque;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 
-import ohos.aafwk.ability.DataAbilityHelper;
-import ohos.app.Context;
-import ohos.app.Environment;
-import ohos.data.rdb.ValuesBucket;
-import ohos.media.photokit.metadata.AVStorage;
-import ohos.system.version.SystemVersion;
-import ohos.utils.net.Uri;
-import ohos.utils.zson.ZSONObject;
-
-/** Only locally generated event descriptions and numeric measurements enter the report. */
+/** UI-thread session measurements and locally generated, redacted event descriptions. */
 final class TvDiagnostics {
+    private static final long MIN_WINDOW_NS = 500_000_000L;
+    private static final long MAX_WINDOW_NS = 5_000_000_000L;
     private final Deque<String> events = new ArrayDeque<>();
     private final SimpleDateFormat clock = new SimpleDateFormat("HH:mm:ss", Locale.ROOT);
-    private long previousTimeNs;
-    private int previousFrames;
-    private int previousDecoded;
-    double receiveFps;
-    double decodeFps;
+    private boolean baseline;
+    private long previousTimeNs, previousSession, previousFullscreen;
+    private int previousFrames, previousDecoded, previousPresented;
+    private Rates measured = Rates.UNAVAILABLE;
+    private Rates fullscreen;
+    private long fullscreenTimeNs;
+    private boolean foregroundActive, fullscreenVideo;
+    private long fullscreenSequence;
+    private volatile long fullscreenPeriod; // UI writes, bridge thread reads alongside the frame counters.
+
+    void setForegroundActive(boolean active) {
+        foregroundActive = active;
+        updateFullscreenPeriod();
+    }
+
+    void setFullscreenVideo(boolean shown) {
+        fullscreenVideo = shown;
+        updateFullscreenPeriod();
+    }
+
+    private void updateFullscreenPeriod() {
+        if (!foregroundActive || !fullscreenVideo) fullscreenPeriod = 0;
+        else if (fullscreenPeriod == 0) fullscreenPeriod = ++fullscreenSequence;
+    }
+
+    long fullscreenPeriod() { return fullscreenPeriod; }
+
+    private static final class Rates {
+        static final Rates UNAVAILABLE = new Rates(-1, -1, -1, 0);
+        final double receive, decode, presented;
+        final long windowMs;
+
+        Rates(double receive, double decode, double presented, long windowMs) {
+            this.receive = receive;
+            this.decode = decode;
+            this.presented = presented;
+            this.windowMs = windowMs;
+        }
+
+        void addTo(Map<String, Object> data) {
+            data.put("receiveFps", receive);
+            data.put("decodeFps", decode);
+            data.put("presentedFps", presented);
+            data.put("sampleWindowMs", windowMs);
+        }
+    }
 
     void event(String description) {
         if (events.size() == 80) events.removeFirst();
         events.addLast(clock.format(new Date()) + "  " + description);
     }
 
-    void sample(int frames, int decoded) {
-        long now = System.nanoTime();
-        double seconds = (now - previousTimeNs) / 1.0e9;
-        boolean continuous = previousTimeNs != 0 && seconds > 0 && frames >= previousFrames && decoded >= previousDecoded;
-        receiveFps = continuous ? (frames - previousFrames) / seconds : 0;
-        decodeFps = continuous ? (decoded - previousDecoded) / seconds : 0;
+    void resetRates() {
+        baseline = false;
+        measured = Rates.UNAVAILABLE;
+        fullscreen = null;
+    }
+
+    void sample(int clients, long session, int frames, int decoded, int presented, long fullscreenPeriod, long now) {
+        if (clients <= 0) {
+            resetRates();
+            return;
+        }
+        long elapsed = now - previousTimeNs;
+        if (!baseline || session != previousSession || elapsed <= 0 || elapsed > MAX_WINDOW_NS ||
+                frames < previousFrames || decoded < previousDecoded || presented < previousPresented) {
+            resetRates();
+        } else if (elapsed < MIN_WINDOW_NS) {
+            // An extra settings/pairing poll must not turn a few microseconds into an FPS spike.
+            return;
+        } else {
+            double seconds = elapsed / 1.0e9;
+            measured = new Rates((frames - previousFrames) / seconds, (decoded - previousDecoded) / seconds,
+                (presented - previousPresented) / seconds, elapsed / 1_000_000L);
+            if (fullscreenPeriod != 0 && fullscreenPeriod == previousFullscreen) {
+                fullscreen = measured;
+                fullscreenTimeNs = now;
+            }
+        }
+        baseline = true;
+        previousTimeNs = now;
+        previousSession = session;
         previousFrames = frames;
         previousDecoded = decoded;
-        previousTimeNs = now;
+        previousPresented = presented;
+        previousFullscreen = fullscreenPeriod;
+    }
+
+    private Rates current(long now) {
+        long age = now - previousTimeNs;
+        return baseline && age >= 0 && age <= MAX_WINDOW_NS ? measured : Rates.UNAVAILABLE;
+    }
+
+    String describeRates(long now) {
+        Rates rates = current(now);
+        if (rates == Rates.UNAVAILABLE) return "帧率尚未采样";
+        return String.format(Locale.ROOT, "接收 %.1f fps   解码 %.1f fps   呈现 %.1f fps",
+            rates.receive, rates.decode, rates.presented);
     }
 
     String recent(int limit) {
@@ -60,56 +126,19 @@ final class TvDiagnostics {
         return list.toString();
     }
 
-    byte[] report(Map<String, Object> stats) {
+    Map<String, Object> report(Map<String, Object> stats, long nowNs) {
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("schemaVersion", 1);
+        data.put("schemaVersion", 2);
         data.put("timestampMs", System.currentTimeMillis());
-        data.put("sdkApi", SystemVersion.getSdkApiVersion());
         data.put("stats", stats);
-        data.put("receiveFps", receiveFps);
-        data.put("decodeFps", decodeFps);
+        current(nowNs).addTo(data);
+        if (fullscreen != null && current(nowNs) != Rates.UNAVAILABLE) {
+            Map<String, Object> last = new LinkedHashMap<>();
+            fullscreen.addTo(last);
+            last.put("ageMs", (nowNs - fullscreenTimeNs) / 1_000_000L);
+            data.put("lastFullscreenSample", last);
+        }
         data.put("events", new ArrayList<>(events));
-        return ZSONObject.toZSONString(data).getBytes(StandardCharsets.UTF_8);
-    }
-
-    static String export(Context context, byte[] data) throws IOException {
-        String filename = "FlowCast-diagnostics-" + System.currentTimeMillis() + ".json";
-        // Some TV firmware has no public Downloads provider.
-        try {
-            Uri collection = AVStorage.Downloads.EXTERNAL_DATA_ABILITY_URI;
-            DataAbilityHelper helper = DataAbilityHelper.creator(context, collection);
-            if (helper != null) {
-                try {
-                    ValuesBucket values = new ValuesBucket();
-                    values.putString(AVStorage.AVBaseColumns.DISPLAY_NAME, filename);
-                    values.putString(AVStorage.AVBaseColumns.MIME_TYPE, "application/json");
-                    int id = helper.insert(collection, values);
-                    if (id > 0) {
-                        Uri item = Uri.appendEncodedPathToUri(collection, Integer.toString(id));
-                        try (OutputStream out = helper.obtainOutputStream(item)) {
-                            out.write(data);
-                        } catch (Exception failedWrite) {
-                            helper.delete(item, null);
-                            throw failedWrite;
-                        }
-                        return "下载/" + filename;
-                    }
-                } finally {
-                    helper.release();
-                }
-            }
-        } catch (Exception | LinkageError ignored) {
-            // Fall back to the app's Documents directory and display its exact path.
-        }
-        File directory = context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS);
-        if (directory == null) directory = context.getFilesDir();
-        File result = new File(directory, filename);
-        try (OutputStream out = new FileOutputStream(result)) {
-            out.write(data);
-        } catch (IOException error) {
-            result.delete();
-            throw error;
-        }
-        return result.getAbsolutePath();
+        return data;
     }
 }

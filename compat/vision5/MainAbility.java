@@ -55,6 +55,7 @@ public final class MainAbility extends Ability {
     private static final int WRAP = ComponentContainer.LayoutConfig.MATCH_CONTENT;
     private static final int NV12 = 21;
     private static final int MAX_PACKET = 8_000_000;
+    private static final String SETTINGS_FILE = "flowcast_receiver";
 
     private DirectionalLayout panel;
     private Image picture;
@@ -63,8 +64,14 @@ public final class MainAbility extends Ability {
     private Text metrics;
     private Text pairingCode;
     private Button pairingButton;
+    private Button clearPairingButton;
+    private Text clearPairingInfo;
+    private final TvControlRequest clearRequest = new TvControlRequest();
+    private TvControlRequest idleStop = new TvControlRequest();
+    private String clearPairingResult = "";
     private static final String[] PAIRING_MODES = {"关闭", "首次连接输码", "每次连接都输码"};
     private volatile int pinMode;
+    private int runningPinMode;
     private Text resolutionInfo;
     private Text negotiationInfo;
     private Text diagnosticInfo;
@@ -83,7 +90,10 @@ public final class MainAbility extends Ability {
     private final Map<TvDisplayModes.Mode, Button> modeButtons = new LinkedHashMap<>();
     private TvDisplayModes modes;
     private volatile TvDisplayModes.Mode target;
+    private int runningServiceFps;
+    private Socket readyBridge;
     private Preferences preferences;
+    private final TvSettings settings = new TvSettings();
     private volatile boolean audioEnabled;
     private volatile boolean fill;
     private int screenWidth;
@@ -98,10 +108,11 @@ public final class MainAbility extends Ability {
     private static final class Stats {
         int requestedWidth, requestedHeight;
         int offeredWidth, offeredHeight;
-        boolean ready, busy;
+        boolean ready, busy, idleForRestart;
         int completedId, status;
         int clients, videoFrames, audioFrames;
         int discoveryState;
+        long session;
         String serviceName = "";
 
         static Stats read(DataInputStream input) throws IOException {
@@ -174,12 +185,12 @@ public final class MainAbility extends Ability {
 
     private final AtomicBoolean drawScheduled = new AtomicBoolean();
     private final AtomicReference<Frame> readyPicture = new AtomicReference<>();
-    private int presented;
+    private volatile int presented;
 
     @Override public void onStart(Intent intent) {
         super.onStart(intent);
         System.loadLibrary("flowcastpixel");
-        preferences = new DatabaseHelper(this).getPreferences("flowcast_receiver");
+        preferences = new DatabaseHelper(this).getPreferences(SETTINGS_FILE);
         Window window = getWindow();
         originalKeep = window.getLayoutConfig().map(c -> (c.flags & LayoutConfig.MARK_SCREEN_ON_ALWAYS) != 0)
             .orElse(false);
@@ -198,12 +209,19 @@ public final class MainAbility extends Ability {
     @Override protected void onActive() {
         super.onActive();
         foreground = true;
+        diagnostics.setForegroundActive(true);
         fullscreen();
         syncScreenOn();
     }
 
+    @Override protected void onInactive() {
+        diagnostics.setForegroundActive(false);
+        super.onInactive();
+    }
+
     @Override protected void onBackground() {
         foreground = false;
+        diagnostics.setForegroundActive(false);
         syncScreenOn();
         super.onBackground();
     }
@@ -234,7 +252,8 @@ public final class MainAbility extends Ability {
         screenWidth = Math.max(1, screen.getPointXToInt());
         screenHeight = Math.max(1, screen.getPointYToInt());
         scale = Math.min(screenWidth / 1280f, screenHeight / 720f);
-        modes = TvDisplayModes.detect(screenWidth, screenHeight, display == null ? 30f : display.getRefreshRate());
+        modes = TvDisplayModes.detect(screenWidth, screenHeight, display == null ? 30f : display.getRefreshRate(),
+            new TvAvcProbe());
         target = modes.resolve(preferences.getString("resMode", "auto"));
         audioEnabled = preferences.getBoolean("audioEnabled", true);
         pinMode = preferences.getInt("pinMode", preferences.getBoolean("requirePin", false) ? 1 : 0);
@@ -307,6 +326,8 @@ public final class MainAbility extends Ability {
         liveButton = button(negotiate, "原生协商（不断开）", this::negotiate);
         reconnectButton = button(negotiate, "重连应用", this::confirmReconnect);
         pairingButton = button(negotiate, "连接配对码", this::choosePairing);
+        clearPairingButton = button(negotiate, "清除已配对设备", this::confirmClearPairing);
+        clearPairingInfo = line(settingsPane, "", 16);
         DirectionalLayout playback = row(settingsPane);
         audioButton = button(playback, "投屏声音", this::toggleAudio);
         fitButton = button(playback, "等比适配", () -> changeFit(false));
@@ -409,6 +430,8 @@ public final class MainAbility extends Ability {
         visible = TvStandby.panelVisible(visible, showingVideo);
         if (videoLayer != null) videoLayer.setShown(!visible && showingVideo);
         panel.setVisibility(visible ? Component.VISIBLE : Component.HIDE);
+        // The native surface and the fullscreen Image fallback both count as fullscreen video.
+        diagnostics.setFullscreenVideo(showingVideo && !visible);
         if (visible && showingVideo) repaintLastFrame();
         picture.setFocusable(visible ? Component.FOCUS_DISABLE : Component.FOCUS_ENABLE);
         if (visible) settingsButton.requestFocus();
@@ -492,11 +515,22 @@ public final class MainAbility extends Ability {
     }
 
     private boolean busy() {
-        return nativePending || stats.busy;
+        return nativePending || stats.busy || idleStop.pending();
     }
 
     private boolean canNegotiate() {
-        return !closing && bridge != null && connections > 0 && videoWidth > 0 && stats.ready && !busy();
+        return !closing && readyBridge != null && readyBridge == bridge && !needsProfileRestart() &&
+            connections > 0 && videoWidth > 0 && stats.ready && !busy();
+    }
+
+    private boolean needsProfileRestart() {
+        return starting && runningServiceFps != modes.serviceFps(target);
+    }
+
+    private boolean canManagePairing() {
+        return starting && !closing && readyBridge != null && readyBridge == bridge &&
+            TvStandby.idleForSettings(stats.idleForRestart, stats.clients, connections, showingVideo) &&
+            !clearRequest.pending() && !idleStop.pending();
     }
 
     private void refresh() {
@@ -509,18 +543,27 @@ public final class MainAbility extends Ability {
             connections > 0 || showingVideo, homePane);
         if (!serviceText.equals(service.getText())) service.setText(serviceText);
         service.setVisibility(serviceText.isEmpty() ? Component.HIDE : Component.VISIBLE);
-        enable(pairingButton, !starting || (!closing && bridge != null && connections == 0 && !showingVideo));
+        enable(pairingButton, !starting ? !clearRequest.pending() : canManagePairing());
         enable(hidePanelButton, showingVideo);
         metrics.setText("连接数 " + connections + "   帧 " + stats.videoFrames + "   解码 " + decoded +
             (pictureWidth > 0 ? "   实际接收 " + dimensions(pictureWidth, pictureHeight) : ""));
         if (settingsPane.getVisibility() == Component.VISIBLE) {
+            enable(clearPairingButton, canManagePairing());
+            String clearHint = clearRequest.pending() ? "正在清除已配对设备…" :
+                !starting || closing ? "请先启动接收器，再清除已配对设备。" :
+                !canManagePairing() ? "接收服务空闲时可清除已配对设备。" : "";
+            if (starting && runningPinMode != pinMode) clearHint = "新配对设置将在接收服务空闲时生效。";
+            String clearText = (clearPairingResult + "  " + clearHint).trim();
+            clearPairingInfo.setText(clearText);
+            clearPairingInfo.setVisibility(clearText.isEmpty() ? Component.HIDE : Component.VISIBLE);
             resolutionInfo.setText("本机屏幕 " + dimensions(screenWidth, screenHeight) + "   目标 " +
-                dimensions(target.width, target.height) + " · " + target.fps + " fps   本次已请求 " +
+                dimensions(target.width, target.height) + " · 最高 " + target.fps + " fps   本次已请求 " +
                 (stats.offeredWidth > 0 ? dimensions(stats.offeredWidth, stats.offeredHeight) : "等待连接"));
             String hint = connections == 0 ? "目标已保存，Mac 连接时生效。" :
                 !stats.ready ? "当前连接未提供即时协商通道，可在 Mac 上重新连接以应用目标。" :
                 "选择分辨率后会请求 Mac 调整画面，实际尺寸由发送端决定。";
-            negotiationInfo.setText(busy() ? "正在请求 Mac 调整分辨率…" :
+            negotiationInfo.setText(needsProfileRestart() ? "帧率目标已保存，空闲后将按新配置重启接收服务。" +
+                (connections > 0 ? "也可选择「重连应用」。" : "") : busy() ? "正在请求 Mac 调整分辨率…" :
                 negotiationResult.isEmpty() ? hint : negotiationResult);
             enable(liveButton, canNegotiate());
             enable(reconnectButton, connections > 0 && !closing && !busy());
@@ -530,8 +573,8 @@ public final class MainAbility extends Ability {
             diagnosticInfo.setText((foreground ? "前台" : "后台") + "   " +
                 (connections > 0 ? "会话已连接" : "等待会话") + "   保持亮屏 " +
                 (keepOn == null ? "未知" : keepOn ? "开启" : "关闭") + "\n" +
-                String.format(Locale.ROOT, "接收 %.1f fps   解码 %.1f fps   音频包 %d",
-                    diagnostics.receiveFps, diagnostics.decodeFps, stats.audioFrames) + "   已显示 " + presentedFrames() + " 帧\n" +
+                diagnostics.describeRates(System.nanoTime()) + "   音频包 " + stats.audioFrames +
+                "   已呈现 " + presentedFrames() + " 帧\n" +
                 "H.264  " + (pictureWidth == 0 ? "等待码流" : dimensions(pictureWidth, pictureHeight)) +
                 "   原生协商 " + (!stats.ready ? "未就绪" : busy() ? "处理中" : "就绪") +
                 (decoderLowLatencyRequested == null ? "" : Boolean.TRUE.equals(decoderLowLatencyRequested)
@@ -542,9 +585,12 @@ public final class MainAbility extends Ability {
 
     private void selectResolution(TvDisplayModes.Mode mode) {
         if (busy() || mode == target) return;
+        if (!saveSetting("投屏分辨率", () -> preferences.putString("resMode", mode.id))) return;
         target = mode;
-        preferences.putString("resMode", mode.id).flush();
-        command(1, mode.width, mode.height);
+        if (readyBridge != null && readyBridge == bridge) {
+            if (needsProfileRestart()) command(4, 1, runningPinMode != 0 ? 1 : 0);
+            else command(1, mode.width, mode.height);
+        }
         negotiationResult = "";
         diagnostics.event("目标已保存 " + dimensions(mode.width, mode.height));
         if (canNegotiate()) negotiate();
@@ -591,23 +637,47 @@ public final class MainAbility extends Ability {
         dialog.show();
     }
 
+    private void confirmClearPairing() {
+        if (!canManagePairing()) return;
+        final Socket client = readyBridge;
+        CommonDialog dialog = new CommonDialog(this);
+        dialog.setTitleText("清除已配对设备？");
+        dialog.setContentText("将移除这台电视记住的所有发送设备。使用「首次连接输码」时，设备下次连接需重新输入配对码。");
+        dialog.setButton(IDialog.BUTTON1, "取消", (d, n) -> d.destroy());
+        dialog.setButton(IDialog.BUTTON2, "清除", (d, n) -> {
+            d.destroy();
+            if (client != readyBridge || !canManagePairing()) {
+                clearPairingResult = "接收状态已改变，请在接收器空闲时重试。";
+                refresh();
+                return;
+            }
+            int request = clearRequest.begin();
+            clearPairingResult = "";
+            command(5, request, 0);
+            getUITaskDispatcher().delayDispatch(() -> finishClearPairing(request, -1), 5000);
+            refresh();
+        });
+        dialog.show();
+    }
+
+    private void finishClearPairing(int request, int result) {
+        if (destroyed) return;
+        TvControlRequest.Result outcome = clearRequest.finish(request, result);
+        if (outcome == null) return;
+        if (outcome == TvControlRequest.Result.SUCCESS) clearPairingResult = "已清除所有已配对设备。";
+        else if (outcome == TvControlRequest.Result.REFUSED) clearPairingResult = "清除失败，请在接收器空闲时检查存储后重试。";
+        else clearPairingResult = "未收到接收器确认，请稍后重试。";
+        diagnostics.event(clearPairingResult);
+        refresh();
+    }
+
     private void setPairingMode(int next) {
-        if (starting && (closing || bridge == null || connections > 0 || showingVideo)) return;
-        if (!preferences.putInt("pinMode", next).flushSync()) {
-            preferences.putInt("pinMode", pinMode);
-            CommonDialog warning = new CommonDialog(this);
-            warning.setTitleText("无法保存配对设置");
-            warning.setContentText("请检查设备存储后重试。");
-            warning.setButton(IDialog.BUTTON1, "关闭", (dialog, index) -> dialog.destroy());
-            warning.show();
-            return;
-        }
+        if (clearRequest.pending() || (starting && !canManagePairing())) return;
+        if (!saveSetting("配对设置", () -> preferences.putInt("pinMode", next))) return;
         pinMode = next;
         updateSelection();
-        if (starting) {
-            restartRequested = true;
-            stopFromPanel();
-        }
+        if (starting) command(4, 1, runningPinMode != 0 ? 1 : 0);
+        refresh();
     }
 
     private void showPairingCode(String code) {
@@ -617,19 +687,41 @@ public final class MainAbility extends Ability {
     }
 
     private void toggleAudio() {
-        audioEnabled = !audioEnabled;
+        boolean next = !audioEnabled;
+        if (!saveSetting("投屏声音", () -> preferences.putBoolean("audioEnabled", next))) return;
+        audioEnabled = next;
         audio.setEnabled(audioEnabled);
-        preferences.putBoolean("audioEnabled", audioEnabled).flush();
         command(3, audioEnabled ? 1 : 0, 0);
         diagnostics.event(audioEnabled ? "已开启投屏声音" : "电视已静音");
         updateSelection();
     }
 
     private void changeFit(boolean crop) {
+        if (crop == fill || !saveSetting("画面适配", () -> preferences.putBoolean("fillScreen", crop))) return;
         fill = crop;
         picture.setScaleMode(crop ? Image.ScaleMode.CLIP_CENTER : Image.ScaleMode.ZOOM_CENTER);
-        preferences.putBoolean("fillScreen", crop).flush();
         updateSelection();
+    }
+
+    private synchronized boolean saveSetting(String label, Runnable update) {
+        boolean saved = settings.save(() -> {
+            update.run();
+            return preferences.flushSync();
+        }, this::reloadPreferences);
+        if (!saved) {
+            CommonDialog warning = new CommonDialog(this);
+            warning.setTitleText("无法保存" + label);
+            warning.setContentText("请检查设备存储后重试。");
+            warning.setButton(IDialog.BUTTON1, "关闭", (dialog, index) -> dialog.destroy());
+            warning.show();
+        }
+        return saved;
+    }
+
+    private void reloadPreferences() {
+        DatabaseHelper database = new DatabaseHelper(this);
+        database.removePreferencesFromCache(SETTINGS_FILE);
+        preferences = java.util.Objects.requireNonNull(database.getPreferences(SETTINGS_FILE));
     }
 
     private void retryResources() {
@@ -671,6 +763,8 @@ public final class MainAbility extends Ability {
         data.put("screenHeight", screenHeight);
         data.put("requestedWidth", target.width);
         data.put("requestedHeight", target.height);
+        data.put("targetFps", target.fps);
+        data.put("nativeSession", stats.session);
         data.put("advertisedTargetWidth", stats.requestedWidth);
         data.put("advertisedTargetHeight", stats.requestedHeight);
         data.put("offeredWidth", stats.offeredWidth);
@@ -694,14 +788,14 @@ public final class MainAbility extends Ability {
         data.put("nativeReady", stats.ready);
         data.put("nativeBusy", busy());
         data.put("nativeStatus", stats.status);
-        byte[] report = diagnostics.report(data);
+        Map<String, Object> report = diagnostics.report(data, System.nanoTime());
         exporting = true;
         enable(exportButton, false);
         new Thread(() -> {
             String result;
             try {
-                result = "已保存至 " + TvDiagnostics.export(this, report);
-            } catch (Exception error) {
+                result = "已保存至 " + TvDiagnosticExport.save(this, report);
+            } catch (Exception | LinkageError error) {
                 result = "保存失败，请检查存储空间后重试。";
             }
             String message = result;
@@ -734,7 +828,8 @@ public final class MainAbility extends Ability {
 
     private void pollStats(Socket client) {
         if (client != bridge || closing || destroyed) return;
-        command(4, 1, pinMode != 0 ? 1 : 0); // Request the current DNS-SD name with this stats snapshot.
+        if (diagnosticsPane.getVisibility() == Component.VISIBLE) refresh(); // Expire rates even if the bridge stalls.
+        command(4, 1, runningPinMode != 0 ? 1 : 0); // Include the service name and any current PIN.
         getUITaskDispatcher().delayDispatch(() -> pollStats(client), 1000);
     }
 
@@ -746,26 +841,33 @@ public final class MainAbility extends Ability {
         stats = new Stats();
         nativePending = false;
         negotiationResult = "";
+        TvDisplayModes.Mode initial = target;
+        int serviceFps = modes.serviceFps(initial);
+        runningServiceFps = serviceFps;
+        int initialPinMode = pinMode;
+        runningPinMode = initialPinMode;
         audio.setEnabled(audioEnabled);
         diagnostics.event("启动接收");
         refresh();
         enable(startButton, false);
         enable(stopButton, true);
         status.setText("正在启动");
-        new Thread(this::receive, "FlowCast-receiver").start();
+        new Thread(() -> receive(initial, serviceFps, initialPinMode), "FlowCast-receiver").start();
     }
 
-    private String receiverId() {
+    private synchronized String receiverId() throws IOException {
+        if (!settings.recover(this::reloadPreferences)) throw new IOException("无法读取接收器标识");
         String id = preferences.getString("deviceId", "");
         if (!id.isEmpty()) return id;
         byte[] bytes = new byte[6];
         new SecureRandom().nextBytes(bytes);
         bytes[0] = (byte) ((bytes[0] & 0xfc) | 0x02);
-        id = String.format(Locale.ROOT, "%02x:%02x:%02x:%02x:%02x:%02x",
+        String created = String.format(Locale.ROOT, "%02x:%02x:%02x:%02x:%02x:%02x",
                            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]);
-        preferences.putString("deviceId", id);
-        preferences.flushSync();
-        return id;
+        if (!settings.save(() -> preferences.putString("deviceId", created).flushSync(), this::reloadPreferences)) {
+            throw new IOException("无法保存接收器标识");
+        }
+        return created;
     }
 
     private File executable() throws IOException {
@@ -780,19 +882,18 @@ public final class MainAbility extends Ability {
         throw new IOException("找不到接收器");
     }
 
-    private void receive() {
+    private void receive(TvDisplayModes.Mode initial, int serviceFps, int initialPinMode) {
         String result = "已停止";
         try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             listener = server;
             server.setSoTimeout(10_000);
             if (closing) return;
             File key = new File(getFilesDir(), "receiver.pem");
-            TvDisplayModes.Mode initial = target;
             final String nameSetting = TvDeviceName.currentSetting();
             ProcessBuilder builder = new ProcessBuilder(executable().getAbsolutePath(),
                 Integer.toString(server.getLocalPort()), key.getAbsolutePath(), TvDeviceName.read(this, nameSetting), receiverId(),
                 Integer.toString(initial.width), Integer.toString(initial.height), audioEnabled ? "1" : "0",
-                Integer.toString(modes.maxFps), Integer.toString(pinMode));
+                Integer.toString(serviceFps), Integer.toString(initialPinMode));
             builder.redirectErrorStream(true).redirectOutput(new File(getCacheDir(), "receiver.log"));
             core = builder.start();
             if (closing) return;
@@ -812,10 +913,11 @@ public final class MainAbility extends Ability {
                 getUITaskDispatcher().asyncDispatch(() -> {
                     if (closing || destroyed) return;
                     if (bridge != client) return;
+                    readyBridge = client;
                     diagnostics.event("接收器就绪");
                     refresh();
                     stopButton.requestFocus();
-                    command(1, target.width, target.height);
+                    if (!needsProfileRestart()) command(1, target.width, target.height);
                     command(3, audioEnabled ? 1 : 0, 0);
                     pollStats(client);
                 });
@@ -845,8 +947,11 @@ public final class MainAbility extends Ability {
             String finished = result;
             getUITaskDispatcher().asyncDispatch(() -> {
                 starting = false;
+                readyBridge = null;
+                idleStop = new TvControlRequest();
                 if (destroyed) return;
                 showPairingCode("");
+                diagnostics.resetRates();
                 connections = decoded = videoWidth = videoHeight = 0;
                 stats = new Stats();
                 nativePending = false;
@@ -873,6 +978,14 @@ public final class MainAbility extends Ability {
         if (length == -1) {
             Stats snapshot = Stats.read(input);
             snapshot.discoveryState = width;
+            snapshot.idleForRestart = height == 1;
+            snapshot.session = timestamp; // Unsigned 32-bit generation carried in the 64-bit header.
+            // Timestamp and read all counters at receipt. Queued UI work can run much later.
+            long period = diagnostics.fullscreenPeriod();
+            long sampleTime = System.nanoTime();
+            int sampleDecoded = decoded;
+            int samplePresented = presentedFrames();
+            long sampleFullscreen = period == diagnostics.fullscreenPeriod() ? period : 0;
             Socket client = bridge;
             getUITaskDispatcher().asyncDispatch(() -> {
                 if (destroyed || closing || bridge != client) return;
@@ -881,19 +994,23 @@ public final class MainAbility extends Ability {
                         "即时协商未完成，目标已保存，可稍后重试。";
                     diagnostics.event(negotiationResult);
                 }
-                // Compare the setting captured at launch, independent of any mDNS collision suffix.
-                if (connections == 0 && snapshot.clients == 0 && !nameSetting.equals(TvDeviceName.currentSetting())) {
-                    restartRequested = true;
-                    diagnostics.event("设备名称已更新，重新广播");
-                    stopFromPanel();
-                    return;
+                if (!idleStop.pending() && !clearRequest.pending() &&
+                    TvStandby.idleForSettings(snapshot.idleForRestart, snapshot.clients, connections, showingVideo)) {
+                    // Compare the setting captured at launch, independent of any mDNS collision suffix.
+                    boolean nameChanged = !nameSetting.equals(TvDeviceName.currentSetting());
+                    if (needsProfileRestart() || runningPinMode != pinMode || nameChanged) {
+                        // A sender can open a connection after this snapshot. The core checks again
+                        // and stops accepting senders atomically before acknowledging.
+                        command(6, idleStop.begin(), 0);
+                    }
                 }
                 stats = snapshot;
                 if (connections != snapshot.clients) {
                     connections = snapshot.clients;
                     syncScreenOn();
                 }
-                diagnostics.sample(snapshot.videoFrames, decoded);
+                diagnostics.sample(snapshot.clients, snapshot.session, snapshot.videoFrames, sampleDecoded,
+                    samplePresented, sampleFullscreen, sampleTime);
                 refresh();
             });
             return;
@@ -915,7 +1032,30 @@ public final class MainAbility extends Ability {
             String code = TvPairing.readCode(input, width);
             Socket client = bridge;
             getUITaskDispatcher().asyncDispatch(() -> {
-                if (pinMode != 0 && !closing && !destroyed && client == bridge) showPairingCode(code);
+                if (runningPinMode != 0 && !closing && !destroyed && client == bridge) {
+                    if (!code.isEmpty()) stats.idleForRestart = false;
+                    showPairingCode(code);
+                }
+            });
+            return;
+        }
+        if (length == -6) {
+            getUITaskDispatcher().asyncDispatch(() -> finishClearPairing(width, timestamp == 0 ? height : -1));
+            return;
+        }
+        if (length == -7) {
+            Socket client = bridge;
+            getUITaskDispatcher().asyncDispatch(() -> {
+                if (destroyed || closing || client != readyBridge) return;
+                TvControlRequest.Result outcome = idleStop.finish(width, timestamp == 0 ? height : -1);
+                if (outcome == TvControlRequest.Result.SUCCESS) {
+                    restartRequested = true;
+                    diagnostics.event("接收器已空闲，应用新设置");
+                    stopFromPanel();
+                } else if (outcome != null) {
+                    stats.idleForRestart = false;
+                    refresh();
+                }
             });
             return;
         }
@@ -942,6 +1082,7 @@ public final class MainAbility extends Ability {
             }
             getUITaskDispatcher().asyncDispatch(() -> {
                 if (closing || destroyed) return;
+                if (width == 0 || connections == 0) diagnostics.resetRates();
                 connections = width;
                 diagnostics.event(width == 0 ? "会话已断开" : "发送端已连接");
                 syncScreenOn();
@@ -1214,6 +1355,7 @@ public final class MainAbility extends Ability {
     private void stopFromPanel() {
         if (!starting || closing) return;
         showPairingCode("");
+        diagnostics.resetRates();
         status.setText("正在停止");
         enable(stopButton, false);
         stopReceiver();

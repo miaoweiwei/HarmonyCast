@@ -4,12 +4,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
-import ohos.media.codec.CodecDescription;
-import ohos.media.codec.CodecDescriptionList;
-import ohos.media.common.Format;
-
 /** Receiver input sizes. The system display and the AVC decoder have independent limits. */
 final class TvDisplayModes {
+    interface DecoderProbe {
+        boolean supports(int width, int height, int fps);
+    }
+
     static final class Mode {
         final String id;
         final String label;
@@ -28,23 +28,48 @@ final class TvDisplayModes {
             this.height = height;
             this.fps = fps;
         }
+
+        long area() {
+            return (long) width * height;
+        }
+
+        boolean within1080p() {
+            return area() <= 1920L * 1080;
+        }
+
+        Mode withFps(int rate) {
+            return new Mode(id, label, width, height, rate);
+        }
+
+        boolean smootherThan(Mode other) {
+            if (within1080p() != other.within1080p()) return within1080p();
+            if (!within1080p()) return area() < other.area();
+            if (fps != other.fps) return fps > other.fps;
+            return area() > other.area();
+        }
     }
 
     final List<Mode> choices;
+    private final int sharedFps;
 
-    final int maxFps;
-
-    private TvDisplayModes(List<Mode> sizes, int maxFps) {
-        this.maxFps = maxFps;
+    private TvDisplayModes(List<Mode> sizes, int sharedFps) {
+        this.sharedFps = sharedFps;
         Mode largest = sizes.get(0);
-        for (Mode mode : sizes) {
-            if ((long) mode.width * mode.height > (long) largest.width * largest.height) largest = mode;
+        Mode smooth = sizes.get(0);
+        for (int index = 0; index < sizes.size(); index++) {
+            Mode tested = sizes.get(index);
+            if (tested.smootherThan(smooth)) smooth = tested;
+            // Regular modes share one service profile across live size changes.
+            Mode regular = tested.withFps(tested.within1080p() ? sharedFps : 30);
+            sizes.set(index, regular);
+            if (index == 0 || regular.area() > largest.area()) largest = regular;
         }
         sizes.add(0, new Mode("auto", "自动", largest.width, largest.height, largest.fps));
+        sizes.add(1, new Mode("smooth", "流畅优先", smooth.width, smooth.height, smooth.fps));
         choices = Collections.unmodifiableList(sizes);
     }
 
-    static TvDisplayModes detect(int screenWidth, int screenHeight, float refreshRate) {
+    static TvDisplayModes detect(int screenWidth, int screenHeight, float refreshRate, DecoderProbe decoder) {
         Mode[] candidates = {
             new Mode("screen", "本机屏幕", screenWidth, screenHeight),
             new Mode("720p", "720p", 1280, 720),
@@ -53,48 +78,26 @@ final class TvDisplayModes {
             new Mode("4k", "4K", 3840, 2160)
         };
         List<Mode> sizes = new ArrayList<>();
-        boolean supports60 = refreshRate >= 59f;
-        try {
-            CodecDescriptionList codecs = new CodecDescriptionList();
-            for (Mode mode : candidates) {
-                if (mode.width <= 0 || mode.height <= 0 || mode.width > 4096 || mode.height > 4096) continue;
-                Format format = new Format();
-                format.putStringValue(Format.MIME, Format.VIDEO_AVC);
-                format.putIntValue(Format.WIDTH, mode.width);
-                format.putIntValue(Format.HEIGHT, mode.height);
-                if (!supports(codecs, format, 30)) continue;
-                sizes.add(mode);
-                if (supports60 && lowResolution(mode)) supports60 = supports(codecs, format, 60);
+        boolean shared60 = refreshRate >= 59f;
+        for (Mode mode : candidates) {
+            if (mode.width <= 0 || mode.height <= 0 || mode.width > 4096 || mode.height > 4096) continue;
+            if (!decoder.supports(mode.width, mode.height, 30)) continue;
+            if (mode.within1080p()) {
+                if (refreshRate >= 59f && decoder.supports(mode.width, mode.height, 60)) mode = mode.withFps(60);
+                else shared60 = false;
             }
-        } catch (RuntimeException | LinkageError ignored) {
-            supports60 = false;
+            sizes.add(mode);
         }
-        // Preserve 30 fps targets even when capability enumeration is unavailable.
+        // Vision 5 retains its existing 720p30 fallback if codec enumeration is unavailable.
         if (sizes.isEmpty()) {
             sizes.add(candidates[1]);
-            supports60 = false;
+            shared60 = false;
         }
-        if (supports60) {
-            for (int index = 0; index < sizes.size(); index++) {
-                Mode mode = sizes.get(index);
-                if (lowResolution(mode)) {
-                    sizes.set(index, new Mode(mode.id, mode.label, mode.width, mode.height, 60));
-                }
-            }
-        }
-        return new TvDisplayModes(sizes, supports60 ? 60 : 30);
+        return new TvDisplayModes(sizes, shared60 ? 60 : 30);
     }
 
-    private static boolean lowResolution(Mode mode) {
-        return (long) mode.width * mode.height <= 1920L * 1080;
-    }
-
-    private static boolean supports(CodecDescriptionList codecs, Format format, int fps) {
-        format.putIntValue(Format.FRAME_RATE, fps);
-        for (CodecDescription codec : codecs.findDecoder(format)) {
-            if (!codec.isSoftware() && !codec.getName().endsWith(".secure")) return true;
-        }
-        return false;
+    int serviceFps(Mode mode) {
+        return mode.id.equals("smooth") ? mode.fps : sharedFps;
     }
 
     Mode resolve(String savedId) {
