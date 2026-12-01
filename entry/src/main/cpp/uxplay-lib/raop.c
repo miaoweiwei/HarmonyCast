@@ -160,7 +160,9 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
         return NULL;
     }
     conn->session = pairing_session_init(raop->pairing);
-    if (!conn->session) {
+    if (!conn->session || (raop->callbacks.transport_connection &&
+        !raop->callbacks.transport_connection(raop->callbacks.cls, true))) {
+        if (conn->session) pairing_session_destroy(conn->session);
         fairplay_destroy(conn->fairplay);
         free(conn);
         return NULL;
@@ -616,6 +618,9 @@ conn_destroy(void *ptr) {
         free(conn->client_session_id);
     }
 
+    if (raop->callbacks.transport_connection) {
+        raop->callbacks.transport_connection(raop->callbacks.cls, false);
+    }
     free(conn);
 }
 

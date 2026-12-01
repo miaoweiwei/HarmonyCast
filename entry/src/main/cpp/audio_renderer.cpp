@@ -11,9 +11,8 @@
 /*
  * Audio path.
  *
- * AirPlay mirroring usually carries PCM (ct = 1) or ALAC (ct = 2) at 44.1 kHz
- * stereo. AAC-LC / AAC-ELD (ct = 4 / 8) are decoded by the platform audio codec.
- * Decoded PCM goes into a lock-free ring buffer drained by an OHAudio renderer.
+ * PCM (ct = 1), ALAC (ct = 2) and AAC-ELD (ct = 8) feed the PCM ring buffer
+ * drained by the OHAudio renderer.
  */
 
 #ifndef _GNU_SOURCE
@@ -34,6 +33,7 @@
 #include <ohaudio/native_audiostreambuilder.h>
 #include <ohaudio/native_audiorenderer.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -80,6 +80,8 @@ struct AudioState {
     uint64_t restarts = 0;
     uint64_t stalled_checks = 0;
     std::vector<uint8_t> ring = std::vector<uint8_t>(kRingBytes);
+    // Only trimming, flushing and the device callback compete for the read cursor.
+    std::mutex ring_consumer;
     std::atomic<uint64_t> ring_write{0};
     std::atomic<uint64_t> ring_read{0};
     std::vector<int16_t> pcm = std::vector<int16_t>(kMaxSamplesPerChannel * 2);
@@ -96,35 +98,36 @@ inline uint64_t ring_used() {
 
 void ring_push(const uint8_t *src, size_t len) {
     AudioState &a = g_audio;
+    if (len > kRingBytes) {
+        a.bytes_dropped += len;
+        return;
+    }
+    a.pcm_bytes += len;
+    if (!a.playback_enabled.load(std::memory_order_acquire)) return;
     /* Latency trim: if the buffer drifts far behind real time, drop the oldest
        audio so sound stays close to the picture. Without this the backlog that
        builds up at session start (a burst of decoded frames) never drains. */
-    size_t bytes_per_sec = (size_t) (a.sample_rate > 0 ? a.sample_rate : 44100) *
-                            (size_t) (a.channels > 0 ? a.channels : 2) * 2;
-    size_t max_backlog = bytes_per_sec / 3;
-    size_t target_backlog = bytes_per_sec / 8;
-    size_t used_now = (size_t) ring_used();
-    if (used_now > max_backlog) {
-        size_t drop = used_now - target_backlog;
-        a.ring_read.fetch_add(drop, std::memory_order_release);
-        a.bytes_dropped += drop;
-        if ((a.trims++ % 40) == 0) {
-            OH_LOG_Print(LOG_APP, LOG_WARN, LOG_DOMAIN, LOG_TAG,
-                         "audio trim backlog=%{public}d drop=%{public}d",
-                         (int) used_now, (int) drop);
+    size_t frame_bytes = (size_t) a.channels * sizeof(int16_t);
+    size_t max_backlog = (a.sample_rate / 3) * frame_bytes;
+    size_t target_backlog = (a.sample_rate / 8) * frame_bytes;
+    size_t max_used = kRingBytes - len;
+    size_t used = ring_used();
+    if (used > max_backlog || used > max_used) {
+        size_t drop;
+        {
+            std::lock_guard<std::mutex> consumer(a.ring_consumer);
+            used = ring_used();
+            size_t keep = std::min(used, max_used);
+            if (used > max_backlog) keep = std::min(keep, target_backlog);
+            drop = used - keep;
+            a.ring_read.fetch_add(drop, std::memory_order_release);
         }
-    }
-    size_t space = (size_t) kRingBytes - (size_t) ring_used();
-    if (len > space) {
-        size_t used = (size_t) ring_used();
-        size_t drop = len - space;
-        if (drop > used) drop = used;
-        a.ring_read.fetch_add(drop, std::memory_order_release);
-        a.bytes_dropped += drop;
-        space = (size_t) kRingBytes - (size_t) ring_used();
-        if (len > space) {
-            a.bytes_dropped += len;
-            return;
+        if (drop > 0) {
+            a.bytes_dropped += drop;
+            if ((a.trims++ % 40) == 0) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, LOG_DOMAIN, LOG_TAG,
+                             "audio trim backlog=%{public}d drop=%{public}d", (int) used, (int) drop);
+            }
         }
     }
     uint64_t w = a.ring_write.load(std::memory_order_relaxed);
@@ -133,7 +136,6 @@ void ring_push(const uint8_t *src, size_t len) {
     memcpy(a.ring.data() + off, src, first);
     if (first < len) memcpy(a.ring.data(), src + first, len - first);
     a.ring_write.store(w + len, std::memory_order_release);
-    a.pcm_bytes += len;
 }
 
 /* ---------------- OHAudio render callback ---------------- */
@@ -147,7 +149,9 @@ OH_AudioData_Callback_Result OnWriteData(OH_AudioRenderer *renderer, void *userD
     uint8_t *out = (uint8_t *) audioData;
     size_t want = (size_t) audioDataSize;
     size_t got = 0;
-    while (got < want) {
+    // The device callback must never wait for a producer dropping old samples.
+    std::unique_lock<std::mutex> consumer(a.ring_consumer, std::try_to_lock);
+    while (consumer.owns_lock() && got < want) {
         uint64_t r = a.ring_read.load(std::memory_order_acquire);
         uint64_t w = a.ring_write.load(std::memory_order_acquire);
         if (r >= w) break;
@@ -161,7 +165,7 @@ OH_AudioData_Callback_Result OnWriteData(OH_AudioRenderer *renderer, void *userD
         a.ring_read.store(r + chunk, std::memory_order_release);
     }
     if (got < want) memset(out + got, 0, want - got);
-    /* Drain while muted so re-enabling never replays buffered muted audio. */
+    /* A mute may arrive while this callback is copying its last active samples. */
     if (!a.playback_enabled.load(std::memory_order_acquire)) memset(out, 0, want);
     int16_t *pcm = (int16_t *) audioData;
     int samples = audioDataSize / 2;
@@ -447,7 +451,11 @@ void audio_renderer_set_volume_db(double volume_db) {
 }
 
 void audio_renderer_set_enabled(int enabled) {
-    g_audio.playback_enabled.store(enabled != 0, std::memory_order_release);
+    std::lock_guard<std::mutex> g(g_audio.lock);
+    if (g_audio.playback_enabled.exchange(enabled != 0) && !enabled) {
+        std::lock_guard<std::mutex> consumer(g_audio.ring_consumer);
+        g_audio.ring_read.store(g_audio.ring_write.load(), std::memory_order_release);
+    }
     OH_LOG_Print(LOG_APP, LOG_INFO, LOG_DOMAIN, LOG_TAG,
                  "audio local playback=%{public}s (transport unchanged)", enabled ? "on" : "off");
 }
@@ -459,6 +467,7 @@ double audio_renderer_get_volume_db(void) {
 
 void audio_renderer_flush(void) {
     std::lock_guard<std::mutex> g(g_audio.lock);
+    std::lock_guard<std::mutex> consumer(g_audio.ring_consumer);
     g_audio.ring_read.store(g_audio.ring_write.load(std::memory_order_acquire), std::memory_order_release);
 }
 

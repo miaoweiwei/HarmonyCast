@@ -15,7 +15,7 @@ export interface CastStartConfig {
 }
 
 export interface VideoInfo {
-  isH265: number;
+  isH265: boolean;
   width: number;
   height: number;
   widthSource: number;
@@ -77,6 +77,8 @@ export interface CastCallbacks {
 
 export const start: (config: CastStartConfig) => number;
 export const stop: () => void;
+/** Stop only a running receiver with no transports or pending pairing challenge. */
+export const stopIfIdle: () => boolean;
 /** Hardware decoder support for the requested input dimensions, rate and codec. */
 export const supportsVideoMode: (width: number, height: number, fps: number, hevc: boolean) => boolean;
 export const setAudioEnabled: (enabled: boolean) => boolean;
@@ -93,6 +95,10 @@ export interface DiscoverySnapshot {
 }
 export const getDiscovery: () => DiscoverySnapshot;
 export const getPairingPin: () => string;
+/** Clear persisted sender trust when idle or stopped. Takes the same base keyfile as start. */
+export const clearPairedDevices: (keyfile: string) => boolean;
 export const getHttpPort: () => number;
-export const setSurface: (surfaceId: number) => number;
-export const setCallbacks: (callbacks: CastCallbacks) => void;
+/** Attach the XComponent decimal surface ID. Legacy safe positive integers are also accepted. */
+export const setSurface: (surfaceId: string | number) => boolean;
+/** Replace the current handlers. Pass an empty object to unsubscribe. */
+export const setCallbacks: (callbacks: CastCallbacks) => boolean;

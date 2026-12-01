@@ -23,13 +23,14 @@ extern "C" bool OH_AVFormat_GetIntValue(OH_AVFormat *, const char *key, int32_t 
     return true;
 }
 static void expect(int w, int h) {
-    on_stream_changed(nullptr, reinterpret_cast<OH_AVFormat *>(1), nullptr);
+    on_stream_changed(g_vd.codec, reinterpret_cast<OH_AVFormat *>(1), nullptr);
     int a = -1, b = -1;
     video_decoder_get_stats(nullptr, &a, &b, nullptr);
     assert(a == w && b == h);
     assert(g_vd.width == 3840 && g_vd.height == 2160);
 }
 int main() {
+    g_vd.codec = reinterpret_cast<OH_AVCodec *>(1);
     g_vd.width = 3840; g_vd.height = 2160;
     values = {{"width", 2944}, {"height", 1632}, {"picture_width", 2880}, {"picture_height", 1620}};
     expect(2880, 1620); // picture != requested mode != padded buffer

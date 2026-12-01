@@ -16,17 +16,27 @@ const NativeMock: Record<string, Object> = {
     return 0;
   },
   'stop': (): void => { running = false; },
+  'stopIfIdle': (): boolean => {
+    if (!running) return false;
+    running = false;
+    return true;
+  },
   'isRunning': (): boolean => running,
   'supportsVideoMode': (w: number, h: number, fps: number, _hevc: boolean): boolean =>
     w > 0 && h > 0 && w * h <= 3840 * 2160 && fps <= 60,
   'setAudioEnabled': (_enabled: boolean): boolean => true,
   'setDisplaySize': (w: number, h: number): boolean => { width = w; height = h; return true; },
   'requestDisplayUpdate': (_width: number, _height: number): number => -2,
-  'setSurface': (_surfaceId: number): number => 0,
-  'setCallbacks': (value: CastCallbacks): void => { callbacks = value; },
+  'setSurface': (id: string | number): boolean => {
+    if (typeof id === 'number') return Number.isSafeInteger(id) && id > 0;
+    return /^[0-9]{1,20}$/.test(id) && /[1-9]/.test(id) &&
+      (id.length < 20 || id <= '18446744073709551615');
+  },
+  'setCallbacks': (value: CastCallbacks): boolean => { callbacks = value; return true; },
   'getServiceName': (): string => 'HarmonyCast（预览模拟）',
   'getDiscovery': (): DiscoverySnapshot => ({ state: 1, advertisedName: '' }),
   'getPairingPin': (): string => '',
+  'clearPairedDevices': (keyfile: string): boolean => keyfile.length > 0,
   'getHttpPort': (): number => 0,
   'getStats': (): CastStats => ({
     nativeReady: false, nativeBusy: false, nativeStatus: 0, nativeRequestId: 0,

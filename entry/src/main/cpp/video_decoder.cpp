@@ -39,6 +39,7 @@ struct InBuf {
 struct DecoderState {
     std::mutex lock;
     std::mutex qlock;
+    std::mutex output_lock;
     std::deque<PendingNal> pending;
     std::deque<InBuf> free_in;
     OH_AVCodec *codec = nullptr;
@@ -54,7 +55,7 @@ struct DecoderState {
     bool paused = false;
     bool want_idr = true;
     int64_t pts_base_us = -1;
-    int64_t decoded_frames = 0;
+    std::atomic<int64_t> decoded_frames{0};
     int64_t push_ok = 0;
     int64_t push_again = 0;
     int64_t push_err = 0;
@@ -89,6 +90,8 @@ void on_error(OH_AVCodec *codec, int32_t error_code, void *user_data) {
 
 void on_stream_changed(OH_AVCodec *codec, OH_AVFormat *format, void *user_data) {
     (void) user_data;
+    std::lock_guard<std::mutex> output(g_vd.output_lock);
+    if (codec != g_vd.codec) return;
     int32_t w = 0, h = 0, buffer_w = 0, buffer_h = 0;
     int32_t left = -1, right = -1, top = -1, bottom = -1;
     if (format != nullptr) {
@@ -107,13 +110,12 @@ void on_stream_changed(OH_AVCodec *codec, OH_AVFormat *format, void *user_data) 
         }
     }
     // WIDTH/HEIGHT may include hardware padding. Only publish a visible pair,
-    // independently of the decoder allocation hints and without locking its callback.
+    // independently of the decoder allocation hints.
     uint64_t size = w > 0 && h > 0 ? ((uint64_t) (uint32_t) w << 32) | (uint32_t) h : 0;
     g_vd.picture_size.store(size, std::memory_order_relaxed);
     OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
                  "video picture=%{public}dx%{public}d buffer=%{public}dx%{public}d crop=[%{public}d,%{public}d,%{public}d,%{public}d]",
                  w, h, buffer_w, buffer_h, left, top, right, bottom);
-    (void) codec;
 }
 
 /* Assumes g_vd.qlock is held: pairs cached free input buffers with queued NALs. */
@@ -151,12 +153,12 @@ void pump_input_locked() {
 
 void on_need_input_buffer(OH_AVCodec *codec, uint32_t index, OH_AVBuffer *buffer,
                           void *user_data) {
-    (void) codec;
     (void) user_data;
     if (buffer == nullptr) {
         return;
     }
     std::lock_guard<std::mutex> qguard(g_vd.qlock);
+    if (codec != g_vd.codec) return;
     g_vd.free_in.push_back(InBuf{index, buffer});
     if (g_vd.free_in.size() > 32) {
         g_vd.free_in.pop_front();
@@ -168,26 +170,31 @@ void on_new_output_buffer(OH_AVCodec *codec, uint32_t index, OH_AVBuffer *buffer
                           void *user_data) {
     (void) buffer;
     (void) user_data;
-    std::lock_guard<std::mutex> guard(g_vd.lock);
+    std::lock_guard<std::mutex> guard(g_vd.output_lock);
+    if (codec != g_vd.codec) return;
     render_output_locked(codec, index);
 }
 
 void destroy_codec_locked() {
+    OH_AVCodec *retiring = g_vd.codec;
     {
-        std::lock_guard<std::mutex> qguard(g_vd.qlock);
-        g_vd.free_in.clear();
-    }
-    if (g_vd.codec != nullptr) {
-        if (g_vd.started) {
-            OH_VideoDecoder_Stop(g_vd.codec);
-        }
-        OH_VideoDecoder_Destroy(g_vd.codec);
+        // Public operations hold lock. Let current callbacks finish, then retire
+        // the handle before Stop or Destroy can wait for further callbacks.
+        std::scoped_lock callbacks(g_vd.qlock, g_vd.output_lock);
         g_vd.codec = nullptr;
+        g_vd.free_in.clear();
+        g_vd.pending.clear();
+        g_vd.paused = false;
+    }
+    if (retiring != nullptr) {
+        if (g_vd.started) {
+            OH_VideoDecoder_Stop(retiring);
+        }
+        OH_VideoDecoder_Destroy(retiring);
     }
     g_vd.picture_size.store(0, std::memory_order_relaxed);
     g_vd.configured = false;
     g_vd.started = false;
-    g_vd.paused = false;
     g_vd.want_idr = true;
     g_vd.pts_base_us = -1;
 }
@@ -204,6 +211,10 @@ int create_codec_locked() {
         log_e("OH_VideoDecoder_CreateByMime failed");
         return -1;
     }
+    {
+        std::scoped_lock callbacks(g_vd.qlock, g_vd.output_lock);
+        g_vd.codec = codec;
+    }
     OH_AVCodecCallback callbacks;
     callbacks.onError = on_error;
     callbacks.onStreamChanged = on_stream_changed;
@@ -212,13 +223,13 @@ int create_codec_locked() {
     OH_AVErrCode rc = OH_VideoDecoder_RegisterCallback(codec, callbacks, nullptr);
     if (rc != AV_ERR_OK) {
         log_e("RegisterCallback failed");
-        OH_VideoDecoder_Destroy(codec);
+        destroy_codec_locked();
         return -1;
     }
     OH_AVFormat *format = OH_AVFormat_CreateVideoFormat(
         mime, g_vd.width > 0 ? g_vd.width : 1920, g_vd.height > 0 ? g_vd.height : 1080);
     if (format == nullptr) {
-        OH_VideoDecoder_Destroy(codec);
+        destroy_codec_locked();
         return -1;
     }
     OH_AVFormat_SetIntValue(format, OH_MD_KEY_PIXEL_FORMAT, AV_PIXEL_FORMAT_SURFACE_FORMAT);
@@ -228,31 +239,29 @@ int create_codec_locked() {
     OH_AVFormat_Destroy(format);
     if (rc != AV_ERR_OK) {
         log_e("Configure failed");
-        OH_VideoDecoder_Destroy(codec);
+        destroy_codec_locked();
         return -1;
     }
     rc = OH_VideoDecoder_SetSurface(codec, g_vd.window);
     if (rc != AV_ERR_OK) {
         log_e("SetSurface failed");
-        OH_VideoDecoder_Destroy(codec);
+        destroy_codec_locked();
         return -1;
     }
     rc = OH_VideoDecoder_Prepare(codec);
     if (rc != AV_ERR_OK) {
         log_e("Prepare failed");
-        OH_VideoDecoder_Destroy(codec);
+        destroy_codec_locked();
         return -1;
     }
     rc = OH_VideoDecoder_Start(codec);
     if (rc != AV_ERR_OK) {
         log_e("Start failed");
-        OH_VideoDecoder_Destroy(codec);
+        destroy_codec_locked();
         return -1;
     }
-    g_vd.codec = codec;
     g_vd.configured = true;
     g_vd.started = true;
-    g_vd.paused = false;
     log_i("video decoder started");
     return 0;
 }
@@ -492,14 +501,15 @@ extern "C" void video_decoder_flush(void) {
 
 extern "C" void video_decoder_pause(void) {
     std::lock_guard<std::mutex> guard(g_vd.lock);
+    std::lock_guard<std::mutex> qguard(g_vd.qlock);
     g_vd.paused = true;
 }
 
 extern "C" void video_decoder_resume(void) {
     std::lock_guard<std::mutex> guard(g_vd.lock);
+    std::lock_guard<std::mutex> qguard(g_vd.qlock);
     g_vd.paused = false;
     g_vd.want_idr = true;
-    std::lock_guard<std::mutex> qguard(g_vd.qlock);
     pump_input_locked();
 }
 
@@ -511,7 +521,11 @@ extern "C" void video_decoder_destroy(void) {
     }
     g_vd.window = nullptr;
     g_vd.window_owned = false;
+    g_vd.width = g_vd.height = 0;
+    g_vd.is_h265 = 0;
+    g_vd.fps = 60;
     g_vd.decoded_frames = 0;
+    g_vd.push_ok = g_vd.push_again = g_vd.push_err = g_vd.submit_in = 0;
 }
 
 extern "C" void video_decoder_get_stats(int *decoded, int *width, int *height, int *codec) {
@@ -520,5 +534,5 @@ extern "C" void video_decoder_get_stats(int *decoded, int *width, int *height, i
     uint64_t picture = g_vd.picture_size.load(std::memory_order_relaxed);
     if (width != nullptr) *width = (int) (picture >> 32);
     if (height != nullptr) *height = (int) (picture & 0xffffffffu);
-    if (codec != nullptr) *codec = g_vd.is_h265 ? 2 : 1;
+    if (codec != nullptr) *codec = g_vd.codec == nullptr ? 0 : (g_vd.is_h265 ? 2 : 1);
 }

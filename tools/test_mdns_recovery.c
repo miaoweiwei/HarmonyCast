@@ -26,6 +26,8 @@ static atomic_int successful_joins;
 static atomic_int live_memberships;
 static atomic_uint advertised_address, advertised_ethernet;
 static atomic_int has_conflicting_owner, advertised_number;
+enum { WITHDRAWN_RAOP = 1, WITHDRAWN_AIRPLAY = 2 };
+static atomic_int withdrawn_services;
 static int reply_fd = -1;
 static unsigned char reply[1500];
 static size_t reply_length;
@@ -142,7 +144,20 @@ static ssize_t observe_packet(int fd, const void *buffer, size_t length, int fla
     for (int i = 0; i < ns_msg_count(message, ns_s_an); ++i) {
         ns_rr record;
         assert(ns_parserr(&message, ns_s_an, i, &record) == 0);
-        if (!ns_rr_ttl(record)) continue; /* goodbye */
+        if (!ns_rr_ttl(record)) {
+            if (ns_rr_type(record) == ns_t_ptr) {
+                char target[NS_MAXDNAME];
+                assert(ns_name_uncompress(ns_msg_base(message), ns_msg_end(message),
+                                          ns_rr_rdata(record), target, sizeof(target)) > 0);
+                if (dns_name_matches(ns_rr_name(record), "_raop._tcp.local") &&
+                    dns_name_matches(target, "020406080A0C@Receiver (2)._raop._tcp.local"))
+                    atomic_fetch_or(&withdrawn_services, WITHDRAWN_RAOP);
+                if (dns_name_matches(ns_rr_name(record), "_airplay._tcp.local") &&
+                    dns_name_matches(target, "Receiver (2)._airplay._tcp.local"))
+                    atomic_fetch_or(&withdrawn_services, WITHDRAWN_AIRPLAY);
+            }
+            continue;
+        }
         if (ns_rr_type(record) == ns_t_a) {
             assert(ns_rr_rdlen(record) == sizeof(address));
             memcpy(&address, ns_rr_rdata(record), sizeof(address));
@@ -292,11 +307,14 @@ int main(void) {
     assert(strcmp(dnssd_get_name(receiver, NULL), "Receiver (2)") == 0);
     assert(dnssd_get_discovery(receiver, &name) == DNSSD_ADVERTISED && strcmp(name, "Receiver (2)") == 0);
 
-    dnssd_unregister_airplay(receiver);
-    assert(dnssd_get_discovery(receiver, &name) != DNSSD_ADVERTISED && !name);
+    atomic_store(&withdrawn_services, 0);
     dnssd_unregister_raop(receiver);
+    assert(atomic_load(&withdrawn_services) == WITHDRAWN_RAOP);
+    dnssd_unregister_airplay(receiver);
+    assert(atomic_load(&withdrawn_services) == (WITHDRAWN_RAOP | WITHDRAWN_AIRPLAY));
+    assert(dnssd_get_discovery(receiver, &name) != DNSSD_ADVERTISED && !name);
     dnssd_destroy(receiver);
     assert(atomic_load(&live_memberships) == 0);
-    puts("PASS offline start, IPv4 reannouncement, transient scan failure, join retry, dual interfaces and collision renaming");
+    puts("PASS offline start, IPv4 reannouncement, transient scan failure, join retry, dual interfaces, collision renaming and service withdrawal");
     return 0;
 }

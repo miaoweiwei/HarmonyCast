@@ -9,21 +9,24 @@
  *   getServiceName()                -> string
  *   getHttpPort()                   -> number
  *   setSurface(windowId)            -> boolean  (attach the XComponent surface)
- *   setCallbacks({ onVideoInfo, onVideoFrame, onAudioFormat, onAudioFrame,
+ *   setCallbacks({ onVideoInfo, onAudioFormat, onAudioFrame,
  *                  onConnCount, onClient, onMirrorRunning, onLog })
  *
  * Video frames: one Annex-B NAL unit per call. They are handed to video_decoder.cpp
  * (OH_VideoDecoder + OHNativeWindow), never to JS, so no frame data crosses the
- * JS bridge. Audio frames and the small control events do cross it, because the
- * audio path needs the JS-side buffer bookkeeping for OHAudio.
+ * JS bridge. Audio frames also stay in the native renderer. The small control
+ * and diagnostic events use a thread-safe function to reach ArkTS.
  *
  * GPLv3: derived from UxPlay (https://github.com/FDH2/UxPlay).
  */
 
 #include <atomic>
+#include <charconv>
+#include <cmath>
 #include <dlfcn.h>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <ace/xcomponent/native_interface_xcomponent.h>
@@ -31,29 +34,6 @@
 #include <multimedia/player_framework/native_avcapability.h>
 #include <hilog/log.h>
 #include <js_native_api.h>
-
-/* libace_napi.z.so exports these, but this SDK release does not declare them in
- * js_native_api.h (NAPI_VERSION 8 without the experimental block). */
-#ifndef NAPI_TSFN_DECLARED
-#define NAPI_TSFN_DECLARED
-extern "C" {
-napi_status napi_create_threadsafe_function(napi_env env, napi_value func,
-                                            napi_value async_resource,
-                                            napi_value async_resource_name,
-                                            size_t max_queue_size,
-                                            size_t initial_thread_count,
-                                            void *thread_finalize_data,
-                                            napi_finalize thread_finalize_cb,
-                                            void *context,
-                                            napi_threadsafe_function_call_js call_js_cb,
-                                            napi_threadsafe_function *result);
-napi_status napi_call_threadsafe_function(napi_threadsafe_function func, void *data,
-                                           napi_threadsafe_function_call_mode is_blocking);
-napi_status napi_release_threadsafe_function(napi_threadsafe_function func,
-                                              napi_threadsafe_function_release_mode mode);
-}
-#endif
-#include <ace/xcomponent/native_interface_xcomponent.h>
 
 extern "C" {
 #include "cast_bridge.h"
@@ -70,34 +50,14 @@ extern "C" {
 #define LOGI(...) OH_LOG_Print(LOG_APP, LOG_INFO, GLUE_LOG_DOMAIN, GLUE_LOG_TAG, __VA_ARGS__)
 #define LOGE(...) OH_LOG_Print(LOG_APP, LOG_ERROR, GLUE_LOG_DOMAIN, GLUE_LOG_TAG, __VA_ARGS__)
 
-/* --------------------------------------------------------------- state */
-
-struct GlueState {
-    napi_env env = nullptr;
-    napi_ref callback_this = nullptr;         /* the JS object holding the handlers */
-    napi_ref fn_video_info = nullptr;
-    napi_ref fn_video_frame = nullptr;
-    napi_ref fn_audio_format = nullptr;
-    napi_ref fn_audio_frame = nullptr;
-    napi_ref fn_conn_count = nullptr;
-    napi_ref fn_client = nullptr;
-    napi_ref fn_mirror_running = nullptr;
-    napi_ref fn_log = nullptr;
-    std::mutex lock;
-    uint64_t dropped_audio_frames = 0;
-};
-
-static GlueState g_glue;
-
 /* ------------------------------------------------------- thread hopping */
 
 /* raop calls us on its own threads. ArkTS values may only be touched on the JS
  * thread, so every event is marshalled with napi_call_threadsafe_function. */
 
-/* One threadsafe function per event; created lazily on the JS thread. */
+/* Each registration owns its receiver, handler snapshot and event queue. */
 enum EventKind {
     EV_VIDEO_INFO = 0,
-    EV_VIDEO_FRAME,
     EV_AUDIO_FORMAT,
     EV_AUDIO_FRAME,
     EV_CONN_COUNT,
@@ -107,7 +67,18 @@ enum EventKind {
     EV_COUNT
 };
 
-static napi_threadsafe_function g_tsfn[EV_COUNT] = { nullptr };
+static const char *const handler_names[EV_COUNT] = {
+    "onVideoInfo", "onAudioFormat", "onAudioFrame", "onConnCount", "onClient", "onMirrorRunning", "onLog"
+};
+
+struct CallbackSet {
+    napi_threadsafe_function queue = nullptr;
+    napi_ref receiver = nullptr;
+    napi_ref handlers[EV_COUNT] = {};
+};
+
+static std::mutex callback_lock;
+static CallbackSet *current_callbacks = nullptr;
 
 /* Payload posted to the JS thread. Video frames do NOT use this path - they go
  * straight to video_decoder.cpp - so no NAL data is copied here. */
@@ -117,35 +88,44 @@ struct EventPayload {
     int i1 = 0;
     int i2 = 0;
     int i3 = 0;
-    int i4 = 0;
-    int i5 = 0;
-    double d0 = 0.0;
+    cast_video_info_t video = {};
     uint64_t u0 = 0;
     std::string s0;
     std::string s1;
     std::string s2;
 };
 
-static void event_finalize(napi_env env, void *data, void *hint) {
-    (void) env;
-    (void) hint;
-    delete (EventPayload *) data;
+static void finalize_callbacks(napi_env env, void *data, void *) {
+    std::unique_ptr<CallbackSet> callbacks(static_cast<CallbackSet *>(data));
+    {
+        std::lock_guard<std::mutex> guard(callback_lock);
+        if (current_callbacks == callbacks.get()) current_callbacks = nullptr;
+    }
+    if (env) {
+        for (napi_ref handler : callbacks->handlers) {
+            if (handler) napi_delete_reference(env, handler);
+        }
+        if (callbacks->receiver) napi_delete_reference(env, callbacks->receiver);
+    }
 }
 
-/* Runs on the JS thread. */
-static void event_dispatch(napi_env env, napi_value js_cb, void *context, void *data) {
-    (void) context;
-    if (!env || !data) {
-        return;
+/* A closing environment may drain queued items with a null env. N-API owns
+ * the TSFN, while each successful post transfers one payload to this call. */
+static void event_dispatch(napi_env env, napi_value, void *context, void *data) {
+    std::unique_ptr<EventPayload> p(static_cast<EventPayload *>(data));
+    if (!env || !p) return;
+    auto *callbacks = static_cast<CallbackSet *>(context);
+    {
+        std::lock_guard<std::mutex> guard(callback_lock);
+        if (callbacks != current_callbacks) return;
     }
-    EventPayload *p = (EventPayload *) data;
-    napi_value undefined;
-    napi_get_undefined(env, &undefined);
-    napi_value receiver = undefined;
-    napi_handle_scope scope = nullptr;
-    napi_open_handle_scope(env, &scope);
-    if (g_glue.callback_this) {
-        napi_get_reference_value(env, g_glue.callback_this, &receiver);
+    napi_handle_scope scope;
+    if (napi_open_handle_scope(env, &scope) != napi_ok) return;
+    napi_value js_cb, receiver;
+    if (napi_get_reference_value(env, callbacks->handlers[p->kind], &js_cb) != napi_ok ||
+        napi_get_reference_value(env, callbacks->receiver, &receiver) != napi_ok) {
+        napi_close_handle_scope(env, scope);
+        return;
     }
     napi_value args[6];
     size_t argc = 0;
@@ -154,16 +134,20 @@ static void event_dispatch(napi_env env, napi_value js_cb, void *context, void *
     case EV_VIDEO_INFO: {
         napi_create_object(env, &args[0]);
         napi_value v;
-        napi_get_boolean(env, p->i0 != 0, &v);
+        napi_get_boolean(env, p->video.is_h265 != 0, &v);
         napi_set_named_property(env, args[0], "isH265", v);
-        napi_create_int32(env, p->i1, &v);
+        napi_create_int32(env, p->video.width, &v);
         napi_set_named_property(env, args[0], "width", v);
-        napi_create_int32(env, p->i2, &v);
+        napi_create_int32(env, p->video.height, &v);
         napi_set_named_property(env, args[0], "height", v);
-        napi_create_int32(env, p->i3, &v);
+        napi_create_int32(env, p->video.width_source, &v);
         napi_set_named_property(env, args[0], "widthSource", v);
-        napi_create_int32(env, p->i4, &v);
+        napi_create_int32(env, p->video.height_source, &v);
         napi_set_named_property(env, args[0], "heightSource", v);
+        napi_create_int32(env, p->video.x_offset, &v);
+        napi_set_named_property(env, args[0], "xOffset", v);
+        napi_create_int32(env, p->video.y_offset, &v);
+        napi_set_named_property(env, args[0], "yOffset", v);
         argc = 1;
         break;
     }
@@ -232,23 +216,18 @@ static void event_dispatch(napi_env env, napi_value js_cb, void *context, void *
             LOGE("js callback failed for event %d", p->kind);
         }
     }
-    if (scope) {
-        napi_close_handle_scope(env, scope);
-    }
+    napi_close_handle_scope(env, scope);
 }
 
 static void post_event(EventPayload *p) {
-    if (!p) {
-        return;
+    std::lock_guard<std::mutex> guard(callback_lock);
+    if (current_callbacks && current_callbacks->handlers[p->kind]) {
+        napi_status status = napi_call_threadsafe_function(current_callbacks->queue, p, napi_tsfn_nonblocking);
+        if (status == napi_ok) return;
+        // N-API forbids further use of a handle after reporting napi_closing.
+        if (status == napi_closing) current_callbacks = nullptr;
     }
-    int kind = p->kind;
-    if (kind < 0 || kind >= EV_COUNT || !g_tsfn[kind]) {
-        delete p;
-        return;
-    }
-    if (napi_call_threadsafe_function(g_tsfn[kind], p, napi_tsfn_nonblocking) != napi_ok) {
-        delete p;
-    }
+    delete p;
 }
 /* ------------------------------------------ hooks called by the C core */
 
@@ -266,11 +245,7 @@ extern "C" void cast_notify_video_info(const cast_video_info_t *info) {
     }
     EventPayload *p = new EventPayload();
     p->kind = EV_VIDEO_INFO;
-    p->i0 = info->is_h265 ? 1 : 0;
-    p->i1 = info->width;
-    p->i2 = info->height;
-    p->i3 = info->width_source;
-    p->i4 = info->height_source;
+    p->video = *info;
     post_event(p);
 }
 
@@ -402,21 +377,6 @@ static int js_get_int(napi_env env, napi_value obj, const char *key, int fallbac
     return out;
 }
 
-static bool js_get_function(napi_env env, napi_value holder, const char *key, napi_ref *out) {
-    napi_value fn;
-    napi_valuetype type;
-    if (napi_get_named_property(env, holder, key, &fn) != napi_ok) {
-        return false;
-    }
-    if (napi_typeof(env, fn, &type) != napi_ok || type != napi_function) {
-        return false;
-    }
-    if (*out) {
-        napi_delete_reference(env, *out);
-        *out = nullptr;
-    }
-    return napi_create_reference(env, fn, 1, out) == napi_ok;
-}
 /* --------------------------------------------------------------- exports */
 
 static napi_value n_start(napi_env env, napi_callback_info info) {
@@ -473,9 +433,18 @@ static napi_value n_start(napi_env env, napi_callback_info info) {
 static napi_value n_stop(napi_env env, napi_callback_info info) {
     (void) info;
     cast_stop();
+    video_decoder_destroy();
     napi_value undef;
     napi_get_undefined(env, &undef);
     return undef;
+}
+
+static napi_value n_stop_if_idle(napi_env env, napi_callback_info) {
+    const bool stopped = cast_stop_if_idle() != 0;
+    if (stopped) video_decoder_destroy();
+    napi_value out;
+    napi_get_boolean(env, stopped, &out);
+    return out;
 }
 
 static napi_value n_set_audio_enabled(napi_env env, napi_callback_info info) {
@@ -568,6 +537,20 @@ static napi_value n_get_pairing_pin(napi_env env, napi_callback_info) {
     return out;
 }
 
+static napi_value n_clear_paired_devices(napi_env env, napi_callback_info info) {
+    size_t argc = 1, length = 0, copied = 0;
+    napi_value arg;
+    char keyfile[512];
+    const bool cleared = napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr) == napi_ok &&
+        argc == 1 && napi_get_value_string_utf8(env, arg, nullptr, 0, &length) == napi_ok &&
+        length > 0 && length < sizeof(keyfile) &&
+        napi_get_value_string_utf8(env, arg, keyfile, sizeof(keyfile), &copied) == napi_ok &&
+        copied == length && strlen(keyfile) == length && cast_clear_paired_devices(keyfile);
+    napi_value out;
+    napi_get_boolean(env, cleared, &out);
+    return out;
+}
+
 static napi_value n_get_http_port(napi_env env, napi_callback_info info) {
     (void) info;
     napi_value out;
@@ -647,93 +630,87 @@ static napi_value n_get_stats(napi_env env, napi_callback_info info) {
     napi_set_named_property(env, obj, "offeredHeight", v);
     return obj;
 }
-/* Accept a windowId (the XComponent surface id exposed by ArkTS) and build an
- * OHNativeWindow from it. OH_NativeWindow_CreateNativeWindowFromSurfaceId needs
- * API 12+, which is our floor anyway. */
+/* XComponent supplies decimal uint64 IDs. Older callers can still pass an
+ * integral JS number when its full value is exactly representable. */
+static uint64_t read_surface_id(napi_env env, napi_value value) {
+    napi_valuetype type;
+    if (napi_typeof(env, value, &type) != napi_ok) return 0;
+    if (type == napi_number) {
+        double id;
+        if (napi_get_value_double(env, value, &id) == napi_ok &&
+            id >= 1 && id <= 9007199254740991.0 && id == std::trunc(id)) {
+            return static_cast<uint64_t>(id);
+        }
+        return 0;
+    }
+    if (type != napi_string) return 0;
+    char decimal[21]; // 20 digits plus the N-API terminator.
+    size_t length, copied;
+    if (napi_get_value_string_utf8(env, value, nullptr, 0, &length) != napi_ok ||
+        length == 0 || length >= sizeof(decimal) ||
+        napi_get_value_string_utf8(env, value, decimal, sizeof(decimal), &copied) != napi_ok ||
+        copied != length) return 0;
+    uint64_t id = 0;
+    const auto parsed = std::from_chars(decimal, decimal + length, id);
+    return parsed.ec == std::errc{} && parsed.ptr == decimal + length ? id : 0;
+}
+
 static napi_value n_set_surface(napi_env env, napi_callback_info info) {
     size_t argc = 1;
-    napi_value argv[1];
-    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    napi_value arg;
+    uint64_t id = 0;
+    if (napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr) == napi_ok && argc == 1) {
+        id = read_surface_id(env, arg);
+    }
     napi_value out;
-    napi_valuetype type = napi_undefined;
-    if (argc < 1) {
-        napi_get_boolean(env, false, &out);
-        return out;
-    }
-    napi_typeof(env, argv[0], &type);
-    if (type != napi_number) {
-        napi_get_boolean(env, false, &out);
-        return out;
-    }
-    int64_t surface_id = 0;
-    if (napi_get_value_int64(env, argv[0], &surface_id) != napi_ok || surface_id <= 0) {
-        napi_get_boolean(env, false, &out);
-        return out;
-    }
-    int rc = video_decoder_attach_surface_id((uint64_t) surface_id);
-    napi_get_boolean(env, rc == 0, &out);
+    napi_get_boolean(env, id != 0 && video_decoder_attach_surface_id(id) == 0, &out);
     return out;
+}
+
+static napi_status prepare_callbacks(napi_env env, napi_value holder, CallbackSet *callbacks) {
+    bool any = false;
+    for (int kind = 0; kind < EV_COUNT; ++kind) {
+        napi_value fn;
+        napi_status status = napi_get_named_property(env, holder, handler_names[kind], &fn);
+        if (status != napi_ok) return status;
+        napi_valuetype type;
+        status = napi_typeof(env, fn, &type);
+        if (status != napi_ok) return status;
+        if (type != napi_function) continue;
+        status = napi_create_reference(env, fn, 1, &callbacks->handlers[kind]);
+        if (status != napi_ok) return status;
+        any = true;
+    }
+    if (!any) return napi_ok;
+    napi_status status = napi_create_reference(env, holder, 1, &callbacks->receiver);
+    if (status != napi_ok) return status;
+    napi_value name;
+    status = napi_create_string_utf8(env, "HarmonyCast callbacks", NAPI_AUTO_LENGTH, &name);
+    if (status != napi_ok) return status;
+    return napi_create_threadsafe_function(env, nullptr, nullptr, name, 0, 1,
+        callbacks, finalize_callbacks, callbacks, event_dispatch, &callbacks->queue);
 }
 
 static napi_value n_set_callbacks(napi_env env, napi_callback_info info) {
     size_t argc = 1;
-    napi_value argv[1];
-    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
-    napi_value out;
-    napi_valuetype type = napi_undefined;
-    if (argc >= 1) {
-        napi_typeof(env, argv[0], &type);
-    }
-    if (type != napi_object) {
-        napi_get_boolean(env, false, &out);
-        return out;
-    }
-
-    g_glue.env = env;
-    if (g_glue.callback_this) {
-        napi_delete_reference(env, g_glue.callback_this);
-        g_glue.callback_this = nullptr;
-    }
-    napi_create_reference(env, argv[0], 1, &g_glue.callback_this);
-
-    js_get_function(env, argv[0], "onVideoInfo", &g_glue.fn_video_info);
-    js_get_function(env, argv[0], "onAudioFormat", &g_glue.fn_audio_format);
-    js_get_function(env, argv[0], "onAudioFrame", &g_glue.fn_audio_frame);
-    js_get_function(env, argv[0], "onConnCount", &g_glue.fn_conn_count);
-    js_get_function(env, argv[0], "onClient", &g_glue.fn_client);
-    js_get_function(env, argv[0], "onMirrorRunning", &g_glue.fn_mirror_running);
-    js_get_function(env, argv[0], "onLog", &g_glue.fn_log);
-    struct { int kind; napi_ref *ref; const char *name; } table[] = {
-        { EV_VIDEO_INFO, &g_glue.fn_video_info, "onVideoInfo" },
-        { EV_AUDIO_FORMAT, &g_glue.fn_audio_format, "onAudioFormat" },
-        { EV_AUDIO_FRAME, &g_glue.fn_audio_frame, "onAudioFrame" },
-        { EV_CONN_COUNT, &g_glue.fn_conn_count, "onConnCount" },
-        { EV_CLIENT, &g_glue.fn_client, "onClient" },
-        { EV_MIRROR_RUNNING, &g_glue.fn_mirror_running, "onMirrorRunning" },
-        { EV_LOG, &g_glue.fn_log, "onLog" },
-    };
-
-    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
-        int kind = table[i].kind;
-        if (g_tsfn[kind]) {
-            napi_release_threadsafe_function(g_tsfn[kind], napi_tsfn_abort);
-            g_tsfn[kind] = nullptr;
+    napi_value holder;
+    napi_valuetype type;
+    bool ok = napi_get_cb_info(env, info, &argc, &holder, nullptr, nullptr) == napi_ok && argc == 1 &&
+        napi_typeof(env, holder, &type) == napi_ok && type == napi_object;
+    if (ok) {
+        auto *next = new CallbackSet();
+        ok = prepare_callbacks(env, holder, next) == napi_ok;
+        const bool installed = ok && next->queue;
+        if (ok) {
+            std::lock_guard<std::mutex> guard(callback_lock);
+            CallbackSet *previous = current_callbacks;
+            current_callbacks = installed ? next : nullptr;
+            if (previous) napi_release_threadsafe_function(previous->queue, napi_tsfn_abort);
         }
-        if (!*table[i].ref) {
-            continue;
-        }
-        napi_value fn;
-        napi_get_reference_value(env, *table[i].ref, &fn);
-        napi_value res_name;
-        napi_create_string_utf8(env, table[i].name, NAPI_AUTO_LENGTH, &res_name);
-        napi_status st = napi_create_threadsafe_function(env, fn, nullptr, res_name, 0, 1,
-                                       nullptr, event_finalize, nullptr, event_dispatch,
-                                       &g_tsfn[kind]);
-        if (st != napi_ok) {
-            LOGE("create threadsafe function %s failed: %d", table[i].name, (int) st);
-        }
+        if (!installed) finalize_callbacks(env, next, nullptr);
     }
-    napi_get_boolean(env, true, &out);
+    napi_value out = nullptr;
+    napi_get_boolean(env, ok, &out);
     return out;
 }
 /* ------------------------------------------------------------ module init */
@@ -742,6 +719,7 @@ static napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         { "start", nullptr, n_start, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "stop", nullptr, n_stop, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "stopIfIdle", nullptr, n_stop_if_idle, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "isRunning", nullptr, n_is_running, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setAudioEnabled", nullptr, n_set_audio_enabled, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "getStats", nullptr, n_get_stats, nullptr, nullptr, nullptr, napi_default, nullptr },
@@ -751,6 +729,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "getServiceName", nullptr, n_get_service_name, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "getDiscovery", nullptr, n_get_discovery, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "getPairingPin", nullptr, n_get_pairing_pin, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "clearPairedDevices", nullptr, n_clear_paired_devices, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "getHttpPort", nullptr, n_get_http_port, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setSurface", nullptr, n_set_surface, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setCallbacks", nullptr, n_set_callbacks, nullptr, nullptr, nullptr, napi_default, nullptr },

@@ -21,6 +21,9 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <errno.h>
+#ifndef WIN32
+#include <fcntl.h>
+#endif
 
 #include "httpd.h"
 #include "netutils.h"
@@ -65,7 +68,20 @@ struct httpd_s {
     /* Server fds for accepting connections */
     int server_fd4;
     int server_fd6;
+#ifndef WIN32
+    int stop_pipe[2];
+#endif
 };
+
+#ifndef WIN32
+static void close_stop_pipe(httpd_t *httpd) {
+    if (httpd->stop_pipe[0] >= 0) {
+        close(httpd->stop_pipe[0]);
+        close(httpd->stop_pipe[1]);
+        httpd->stop_pipe[0] = httpd->stop_pipe[1] = -1;
+    }
+}
+#endif
 
 const char *
 httpd_get_connection_typename (connection_type_t type) {
@@ -384,12 +400,18 @@ httpd_thread(void *arg)
         }
         MUTEX_UNLOCK(httpd->run_mutex);
 
-        /* Set timeout value to 5ms */
+        /* Periodically expire inactive connections. */
         tv.tv_sec = 1;
         tv.tv_usec = 5000;
 
         /* Get the correct nfds value and set rfds */
         FD_ZERO(&rfds);
+#ifndef WIN32
+        if (httpd->stop_pipe[0] >= 0) {
+            FD_SET(httpd->stop_pipe[0], &rfds);
+            nfds = httpd->stop_pipe[0] + 1;
+        }
+#endif
         if (httpd->open_connections < httpd->max_connections) {
             if (httpd->server_fd4 != -1) {
                 FD_SET(httpd->server_fd4, &rfds);
@@ -439,6 +461,9 @@ httpd_thread(void *arg)
             break;
         }
 
+#ifndef WIN32
+        if (httpd->stop_pipe[0] >= 0 && FD_ISSET(httpd->stop_pipe[0], &rfds)) break;
+#endif
         if (httpd->open_connections < httpd->max_connections &&
             httpd->server_fd4 != -1 && FD_ISSET(httpd->server_fd4, &rfds)) {
             int ret = httpd_accept_connection(httpd, httpd->server_fd4, 0);
@@ -653,6 +678,9 @@ httpd_thread(void *arg)
     // Ensure running reflects the actual state
     MUTEX_LOCK(httpd->run_mutex);
     httpd->running = 0;
+#ifndef WIN32
+    close_stop_pipe(httpd);
+#endif
     MUTEX_UNLOCK(httpd->run_mutex);
 
     logger_log(httpd->logger, LOGGER_DEBUG, "Exiting httpd thread");
@@ -779,10 +807,35 @@ httpd_start(httpd_t *httpd, unsigned short *port)
     }
     logger_log(httpd->logger, LOGGER_INFO, "Initialized server socket(s)");
 
+#ifndef WIN32
+    /* An application may synchronously release the receiver on its UI thread.
+       Wake select immediately without polling more frequently while idle. */
+    if (pipe(httpd->stop_pipe) == 0) {
+        if (httpd->stop_pipe[0] >= FD_SETSIZE ||
+            fcntl(httpd->stop_pipe[0], F_SETFD, FD_CLOEXEC) == -1 ||
+            fcntl(httpd->stop_pipe[1], F_SETFD, FD_CLOEXEC) == -1) {
+            close_stop_pipe(httpd);
+        }
+    } else {
+        httpd->stop_pipe[0] = httpd->stop_pipe[1] = -1;
+    }
+#endif
     /* Set values correctly and create new thread */
     httpd->running = 1;
     httpd->joined = 0;
     THREAD_CREATE(httpd->thread, httpd_thread, httpd);
+    if (!httpd->thread) {
+        httpd->running = 0;
+        httpd->joined = 1;
+#ifndef WIN32
+        close_stop_pipe(httpd);
+#endif
+        CLOSESOCKET(httpd->server_fd4);
+        if (httpd->server_fd6 != -1) CLOSESOCKET(httpd->server_fd6);
+        httpd->server_fd4 = httpd->server_fd6 = -1;
+        MUTEX_UNLOCK(httpd->run_mutex);
+        return -2;
+    }
     MUTEX_UNLOCK(httpd->run_mutex);
 
     return 1;
@@ -813,6 +866,14 @@ httpd_stop(httpd_t *httpd)
         return;
     }
     httpd->running = 0;
+#ifndef WIN32
+    if (httpd->stop_pipe[1] >= 0) {
+        /* Only the first stop writes, and the worker keeps the read end open
+           until it acquires this mutex at exit. */
+        ssize_t result;
+        do { result = write(httpd->stop_pipe[1], "s", 1); } while (result < 0 && errno == EINTR);
+    }
+#endif
     MUTEX_UNLOCK(httpd->run_mutex);
 
     THREAD_JOIN(httpd->thread);

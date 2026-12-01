@@ -9,6 +9,7 @@
  * GPLv3: derived from UxPlay (https://github.com/FDH2/UxPlay).
  */
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -37,6 +38,7 @@ struct CastState {
     dnssd_t *dnssd = nullptr;
     bool running = false;
     int open_connections = 0;
+    int transport_connections = 0;
     int video_frames = 0;
     int audio_frames = 0;
     uint64_t remote_clock_offset = 0;
@@ -64,6 +66,13 @@ void log_callback(void *cls, int level, const char *msg) {
 }
 
 /* ------------------------------------------------------------- callbacks */
+
+bool cb_transport_connection(void *, bool opened) {
+    std::lock_guard<std::mutex> guard(g_state.lock);
+    if (opened && !g_state.running) return false;
+    g_state.transport_connections += opened ? 1 : -1;
+    return true;
+}
 
 void cb_conn_init(void *cls) {
     (void) cls;
@@ -283,6 +292,7 @@ void cb_display_pin(void *cls, char *pin) {
     (void) cls;
     {
         std::lock_guard<std::mutex> guard(g_state.lock);
+        if (!g_state.running) return;
         g_state.pin = pin ? pin : "";
         g_state.pin_deadline = pin_monotonic_seconds() + PIN_LIFETIME_SECONDS;
     }
@@ -290,6 +300,10 @@ void cb_display_pin(void *cls, char *pin) {
 }
 
 // Only SRP-authenticated 32-byte Ed25519 public keys reach this registry.
+std::string paired_clients_path(const char *keyfile) {
+    return std::string(keyfile) + ".pin.clients";
+}
+
 bool registered_key(FILE *file, const char *key) {
     char line[64];
     while (fgets(line, sizeof(line), file)) {
@@ -397,6 +411,7 @@ void install_callbacks(raop_callbacks_t *cbs) {
     cbs->video_set_codec_and_size = cb_video_set_codec_and_size;
     cbs->conn_init = cb_conn_init;
     cbs->conn_destroy = cb_conn_destroy;
+    cbs->transport_connection = cb_transport_connection;
     cbs->audio_flush = cb_audio_flush;
     cbs->video_flush = cb_video_flush;
     cbs->audio_set_client_volume = cb_audio_set_client_volume;
@@ -424,6 +439,33 @@ void install_callbacks(raop_callbacks_t *cbs) {
 }
 
 /* ------------------------------------------------------------ public API */
+
+// Caller holds g_state.lock. A sender can change sockets while the user enters the PIN.
+static bool pairing_or_transport_busy() {
+    return g_state.transport_connections != 0 ||
+           (!g_state.pin.empty() && pin_monotonic_seconds() < g_state.pin_deadline);
+}
+
+extern "C" int cast_is_idle_for_restart(void) {
+    std::lock_guard<std::mutex> guard(g_state.lock);
+    return g_state.running && !pairing_or_transport_busy();
+}
+
+extern "C" int cast_clear_paired_devices(const char *keyfile) {
+    if (!keyfile || !*keyfile) return 0;
+    std::lock_guard<std::mutex> guard(g_state.lock);
+    // Pairing can be halfway through verifying a sender before the UI counts it.
+    if (pairing_or_transport_busy()) return 0;
+    const std::string path = paired_clients_path(keyfile);
+    const auto slash = path.rfind('/');
+    const std::string directory = slash == std::string::npos ? "." : path.substr(0, slash + 1);
+    const char *filename = slash == std::string::npos ? path.c_str() : path.c_str() + slash + 1;
+    const int dir_fd = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0) return 0;
+    const bool empty = unlinkat(dir_fd, filename, 0) == 0 || errno == ENOENT;
+    const bool saved = empty && fsync(dir_fd) == 0;
+    return close(dir_fd) == 0 && saved;
+}
 
 extern "C" int cast_set_display_size(int width, int height) {
     if (width < 1 || height < 1 || width > 65535 || height > 65535) return -1;
@@ -465,7 +507,7 @@ extern "C" int cast_start(const cast_config_t *config) {
                               config->height > 0 ? config->height : 1080) != 0) return -1;
     {
         std::lock_guard<std::mutex> guard(g_state.lock);
-        g_state.paired_clients_path = pin_keyfile.empty() ? "" : pin_keyfile + ".clients";
+        g_state.paired_clients_path = pin_keyfile.empty() ? "" : paired_clients_path(config->keyfile);
         g_state.pin.clear();
         g_state.offered_width = g_state.offered_height = 0;
     }
@@ -619,11 +661,12 @@ extern "C" int cast_start(const cast_config_t *config) {
     return 0;
 }
 
-extern "C" void cast_stop(void) {
+static int stop_receiver(bool only_if_idle) {
     raop_t *raop = nullptr;
     dnssd_t *dnssd = nullptr;
     {
         std::lock_guard<std::mutex> guard(g_state.lock);
+        if (only_if_idle && (!g_state.running || pairing_or_transport_busy())) return 0;
         raop = g_state.raop;
         dnssd = g_state.dnssd;
         g_state.raop = nullptr;
@@ -651,6 +694,15 @@ extern "C" void cast_stop(void) {
        interrupted, which plays nothing while video keeps working. */
     audio_renderer_destroy();
     cast_notify_mirror_running(0);
+    return 1;
+}
+
+extern "C" void cast_stop(void) {
+    stop_receiver(false);
+}
+
+extern "C" int cast_stop_if_idle(void) {
+    return stop_receiver(true);
 }
 
 extern "C" int cast_copy_pairing_pin(char out[5]) {

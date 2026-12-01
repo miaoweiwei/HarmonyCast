@@ -64,6 +64,31 @@ int main() {
     drain_silence();
     assert(g_audio.write_calls.load() == 5);
     assert(g_audio.renderer == existing);
+
+    // A short mute can end before the device's next pull (e.g. during a route change).
+    audio_renderer_set_enabled(1);
+    ring_push(reinterpret_cast<const uint8_t *>(before), sizeof(before));
+    audio_renderer_set_enabled(0);
+    ring_push(reinterpret_cast<const uint8_t *>(before), sizeof(before));
+    audio_renderer_set_enabled(1);
+    ring_push(reinterpret_cast<const uint8_t *>(after), sizeof(after));
+    OnWriteData(nullptr, nullptr, out, sizeof(out));
+    assert(std::memcmp(out, after, sizeof(out)) == 0);
+    assert(ring_used() == 0);
+
+    // 125 ms at 44.1 kHz is a fractional stereo frame. Trimming a startup
+    // burst must keep a left sample first and its matching right sample second.
+    std::vector<int16_t> burst(480 * 2);
+    for (size_t i = 0; i < burst.size(); i += 2) {
+        burst[i] = 1200;
+        burst[i + 1] = -800;
+    }
+    for (int i = 0; i < 40; ++i) {
+        ring_push(reinterpret_cast<const uint8_t *>(burst.data()), burst.size() * sizeof(int16_t));
+    }
+    assert(ring_used() < 40 * burst.size() * sizeof(int16_t));
+    OnWriteData(nullptr, nullptr, out, sizeof(out));
+    assert(std::memcmp(out, burst.data(), sizeof(out)) == 0);
     // Receiver calibration follows the Mac slider, never amplifies above unity,
     // and keeps protocol readback in the original dB units.
     const struct { double db; float gain; } volumes[] = {
@@ -89,5 +114,6 @@ int main() {
     }
     g_audio.renderer = nullptr;
     std::puts("PASS: local mute drains PCM, preserves volume and renderer, and resumes fresh audio");
+    std::puts("PASS: quick mute/unmute drops stale audio and 44.1 kHz backlog trim preserves stereo order");
     std::puts("PASS: 14 gain-curve cases, monotonic bounds, raw dB readback and nonfinite rejection");
 }

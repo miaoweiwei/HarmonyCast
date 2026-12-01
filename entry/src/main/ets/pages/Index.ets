@@ -12,16 +12,97 @@ import { VideoViewport } from "../components/VideoViewport";
 import { preferences } from "@kit.ArkData";
 import libentry from "libentry.so";
 import { picker, fileIo } from "@kit.CoreFileKit";
+import { util } from "@kit.ArkTS";
 import { detectDisplayModes, DisplayMode } from "../services/DisplayModes";
 import { diagnostics } from "../services/Diagnostics";
 import { pairingModeFromSetting, discoveryStatus, panelVisible, sessionPhase, serviceText } from "../services/ReceiverPanel";
 import { ReceiverName } from "../services/ReceiverName";
-import { receiverRuntime } from "../services/ReceiverRuntime";
+import { ReceiverWindow, receiverRuntime } from "../services/ReceiverRuntime";
 
 const TAG: string = "HarmonyCast";
 const DOMAIN: number = 0x0001;
 const PAIRING_MODES: string[] = ["关闭", "首次连接输码", "每次连接都输码"];
 const PREF_NAME: string = "harmonycast_settings";
+let latestCallbackRegistration: number = 0;
+let latestPageOwner: number = 0;
+
+// Check each destination after the preceding page has finished writing to it.
+let previousDiagnosticWrite: Promise<void> = Promise.resolve();
+
+// Newer pickers can return a destination without creating the file first.
+class DeferredDocumentSaveOptions extends picker.DocumentSaveOptions {
+  autoCreateEmptyFile: boolean = false;
+}
+
+async function retryInterrupted<T>(operation: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await operation();
+    } catch (e) {
+      // File I/O reports 13900004 for an interrupted system call.
+      if ((e as BusinessError).code !== 13900004 || attempt >= 3) throw e as Error;
+    }
+  }
+}
+
+async function writeDiagnosticFile(uri: string, snapshot: string): Promise<boolean> {
+  const bytes = util.TextEncoder.create().encodeInto(snapshot);
+  const flags = fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE |
+    fileIo.OpenMode.APPEND | fileIo.OpenMode.NONBLOCK;
+  const file = await retryInterrupted(() => fileIo.open(uri, flags));
+  let sent = 0;
+  try {
+    // The picker grants access to this document. It may already contain a
+    // report; the grant does not include a sibling for an atomic replacement.
+    const target = await retryInterrupted(() => fileIo.stat(file.fd));
+    if (!target.isFile() || target.size !== 0) return false;
+    while (sent < bytes.byteLength) {
+      // write() takes an ArrayBuffer and advances the file position. Its offset
+      // option addresses the file, so pass the unwritten portion of the buffer.
+      const end = Math.min(sent + 16384, bytes.byteLength);
+      const chunk = bytes.buffer.slice(bytes.byteOffset + sent, bytes.byteOffset + end);
+      const count = await retryInterrupted(() => fileIo.write(file.fd, chunk));
+      if (!Number.isInteger(count) || count <= 0 || count > chunk.byteLength) throw new Error("诊断写入未完成");
+      sent += count;
+    }
+    await retryInterrupted(() => fileIo.fsync(file.fd));
+    return (await retryInterrupted(() => fileIo.stat(file.fd))).size === sent;
+  } catch (e) {
+    // Undo a partial write only on the same descriptor, while its size still
+    // matches the bytes written to the originally empty file.
+    if (sent > 0 && (await retryInterrupted(() => fileIo.stat(file.fd))).size === sent) {
+      await retryInterrupted(() => fileIo.truncate(file.fd, 0));
+      await retryInterrupted(() => fileIo.fsync(file.fd));
+    }
+    throw e as Error;
+  } finally {
+    await fileIo.close(file);
+  }
+}
+
+// All pages share the SDK's in-memory Preferences cache. A failed flush leaves
+// dirty values there; discard that instance before any later read or write.
+let previousPreferenceAccess: Promise<void> = Promise.resolve();
+let discardPreferenceCache: boolean = false;
+
+function usePreferences(context: common.Context,
+  operation: (store: preferences.Preferences) => Promise<void>): Promise<void> {
+  const result = previousPreferenceAccess.then(async () => {
+    if (discardPreferenceCache) {
+      await preferences.removePreferencesFromCache(context, PREF_NAME);
+      discardPreferenceCache = false;
+    }
+    const store = await preferences.getPreferences(context, PREF_NAME);
+    try {
+      await operation(store);
+    } catch (e) {
+      discardPreferenceCache = true;
+      throw e as Error;
+    }
+  });
+  previousPreferenceAccess = result.catch(() => {});
+  return result;
+}
 
 @Entry
 @Component
@@ -43,20 +124,32 @@ struct Index {
   @State diagnosticsVisible: boolean = false;
   @State diagnosticSummary: string = "等待采样";
   @State diagnosticEvents: string[] = [];
+  private displayedEventRevision: number = -1;
   @State exporting: boolean = false;
   private initialized: boolean = false;
+  private callbackRegistration: number = 0;
+  private pageOwner: number = 0;
+  private receiverGeneration: number = 0;
   /* Fallback aspect before the first decoded frame. Actual stream dimensions
    * take priority; rotating the window never changes the advertised session. */
   @State surfaceAspect: number = 16 / 9;
   @State audioEnabled: boolean = true;
   @State pinMode: number = 0;
   @State pairingPin: string = "";
-  @State savingPin: boolean = false;
-  private pinPolicyLoaded: boolean = false;
+  @State settingsBusy: boolean = false;
+  @State confirmingClear: boolean = false;
+  @State pinPolicyLoaded: boolean = false;
+  private pageOpen: boolean = true;
+  private pageGeneration: number = 0;
   @State resMode: string = "maximum";
+  private savedResMode: string = "maximum";
   @State resChoices: DisplayMode[] = [];
   @State maxFps: number = 30;
   private supportsHevc: boolean = false;
+  private smoothHevc: boolean = false;
+  @State smoothFps: number = 30;
+  private runningFps: number = 0;
+  @State displayRestartPending: boolean = false;
   @State deviceSizeText: string = "";
   @State requestedWidth: number = 0;
   @State requestedHeight: number = 0;
@@ -68,7 +161,6 @@ struct Index {
   private lastNativeCompletedId: number = 0;
   private canRotate: boolean = deviceInfo.deviceType === "phone" || deviceInfo.deviceType === "tablet";
   private timer: number = -1;
-  private pref: preferences.Preferences | null = null;
   @State namePermission: boolean = false;
   @State requestingName: boolean = false;
   private receiverName: ReceiverName = new ReceiverName();
@@ -76,18 +168,59 @@ struct Index {
   private namePending: boolean = false;
   private receiverMac: string = "";
   private xComponentController: XComponentController = new XComponentController();
+  private receiverWindow: ReceiverWindow | null = null;
+  private removeAvailabilityListener: (() => void) | null = null;
+  private resumePending: boolean = false;
+
+  private ownsReceiverWindow(): boolean {
+    return this.pageOpen && this.pageOwner === latestPageOwner && this.receiverWindow !== null &&
+      this.receiverWindow === receiverRuntime.currentWindow;
+  }
 
   aboutToAppear(): void {
+    this.pageOpen = true;
+    this.pageOwner = ++latestPageOwner;
+    this.receiverWindow = receiverRuntime.currentWindow;
     hilog.info(DOMAIN, TAG, "Index aboutToAppear");
-    this.registerCallbacks();
+    if (this.receiverWindow !== null) {
+      this.removeAvailabilityListener = this.receiverWindow.onAvailabilityChange((available: boolean) => {
+        this.receiverAvailabilityChanged(available);
+      });
+      if (this.receiverWindow.canReceive && this.receiverPhase !== "STOPPED" && !libentry.isRunning()) {
+        // A full hide and return can occur between this page detaching and remounting.
+        this.resumePending = true;
+        this.resetStopped("接收服务已停止");
+      }
+      this.receiverAvailabilityChanged(this.receiverWindow.canReceive);
+    }
+  }
+
+  private receiverAvailabilityChanged(available: boolean): void {
+    if (!this.ownsReceiverWindow()) return;
+    if (available) {
+      this.registerCallbacks();
+      this.resumeIfReady();
+    } else {
+      this.releaseCallbacks();
+      this.stopStatsTimer();
+      if (this.receiverPhase !== "STOPPED") {
+        this.resumePending = true;
+        // ReceiverRuntime already stopped the native listener and any connected sender.
+        this.resetStopped("应用退到后台，停止接收");
+      }
+    }
+  }
+
+  private resumeIfReady(): void {
+    if (this.resumePending && !this.settingsBusy && this.pinPolicyLoaded &&
+      this.receiverWindow?.canReceive) this.startReceiver();
   }
 
   onPageShow(): void {
     hilog.info(DOMAIN, TAG, "onPageShow");
     if (!this.initialized) {
-      this.initialized = true;
-      this.initAndStart();
-    } else {
+      this.initAndStart(false);
+    } else if (this.receiverWindow?.canReceive && this.receiverPhase !== "STOPPED") {
       this.refreshReceiverName();
       this.startStatsTimer();
     }
@@ -113,21 +246,60 @@ struct Index {
     return false;
   }
 
+  private releaseCallbacks(): void {
+    if (this.callbackRegistration !== 0 && this.callbackRegistration === latestCallbackRegistration) {
+      libentry.setCallbacks({});
+    }
+    this.callbackRegistration = 0;
+  }
+
   aboutToDisappear(): void {
+    this.removeAvailabilityListener?.();
+    this.removeAvailabilityListener = null;
+    this.releaseCallbacks();
+    this.pageOpen = false;
+    this.receiverWindow = null;
+    this.pageGeneration++;
+    this.exporting = false;
     this.receiverName.close();
+    this.stopStatsTimer();
+  }
+
+  private stopStatsTimer(): void {
     if (this.timer >= 0) {
       clearInterval(this.timer);
       this.timer = -1;
     }
   }
 
-  private async initAndStart(): Promise<void> {
+  private async initAndStart(userRequested: boolean = true): Promise<void> {
+    const owner = this.receiverWindow;
+    if (owner === null || !this.ownsReceiverWindow() || this.settingsBusy || this.receiverPhase !== "STOPPED") return;
+    if (userRequested) owner.manuallyStopped = false;
+    this.initialized = true;
+    this.resumePending = !owner.manuallyStopped;
+    this.settingsBusy = true;
     this.pinPolicyLoaded = false;
-    await this.loadPrefs();
-    this.startReceiver();
+    try {
+      await this.loadPrefs();
+      this.pinPolicyLoaded = true;
+    } catch (e) {
+      this.resumePending = false;
+      this.statusText = "暂时无法读取接收设置，请重试";
+      this.pushLog(this.statusText);
+      return;
+    } finally {
+      this.settingsBusy = false;
+    }
+    if (owner.manuallyStopped && this.ownsReceiverWindow()) {
+      this.statusText = "已停止";
+      this.refreshDisplayModes();
+    }
+    this.resumeIfReady();
   }
 
   private onUiVisibilityChanged(): void {
+    this.refreshDiagnostics();
     if (!this.canRotate) {
       return;
     }
@@ -136,6 +308,7 @@ struct Index {
       return;
     }
     window.getLastWindow(context).then((win: window.Window) => {
+      if (!this.ownsReceiverWindow()) return;
       return win.setWindowSystemBarEnable(this.uiVisible ? ['status', 'navigation'] : []);
     }).catch((e: BusinessError) => {
       hilog.warn(DOMAIN, TAG, "system bars: %{public}s", e.message);
@@ -149,6 +322,7 @@ struct Index {
         return;
       }
       const win: window.Window = await window.getLastWindow(context);
+      if (!this.ownsReceiverWindow()) return;
       const lock: boolean = !this.landscapeLocked;
       await win.setPreferredOrientation(lock ? window.Orientation.LANDSCAPE :
         window.Orientation.AUTO_ROTATION_RESTRICTED);
@@ -162,55 +336,89 @@ struct Index {
   private refreshDisplayModes(): void {
     let w = 0;
     let h = 0;
+    let display60 = false;
     try {
       const d: display.Display = display.getDefaultDisplaySync();
       w = d.width;
       h = d.height;
+      display60 = d.refreshRate >= 59;
+      if (deviceInfo.sdkApiVersion >= 20 && d.supportedRefreshRates) {
+        display60 = display60 || d.supportedRefreshRates.some(rate => rate >= 59);
+      }
     } catch (e) {
       this.pushLog("无法读取本机屏幕尺寸");
     }
     this.deviceSizeText = w > 0 && h > 0 ? w + " × " + h : "未知";
-    const capabilities = detectDisplayModes(w, h, libentry.supportsVideoMode);
+    const capabilities = detectDisplayModes(w, h, libentry.supportsVideoMode, display60);
     this.resChoices = capabilities.choices;
     this.maxFps = capabilities.maxFps;
     this.supportsHevc = capabilities.hevc;
-    if (!this.resChoices.some(mode => mode.id === this.resMode)) this.resMode = "maximum";
+    this.smoothFps = capabilities.smoothFps;
+    this.smoothHevc = capabilities.smoothHevc;
+    this.resMode = this.resChoices.some(mode => mode.id === this.savedResMode) ? this.savedResMode : "maximum";
   }
 
   private async loadPrefs(): Promise<void> {
-    try {
-      this.pref = await preferences.getPreferences(getContext(this), PREF_NAME);
-      const previous = await this.pref.get("requirePin", false);
-      const policy = await this.pref.get("pinMode", previous);
+    await usePreferences(getContext(this), async (store: preferences.Preferences) => {
+      // get() may substitute its default for a different stored type. Inspect the
+      // snapshot so a legacy boolean and a newer numeric PIN policy stay distinct.
+      const saved = await store.getAll() as Record<string, preferences.ValueType>;
+      const previous = saved.requirePin !== undefined ? saved.requirePin : false;
+      const policy = saved.pinMode !== undefined ? saved.pinMode : previous;
       if (typeof policy !== "number" && typeof policy !== "boolean") throw new Error("配对设置无效");
       this.pinMode = pairingModeFromSetting(policy as number | boolean);
-      this.pinPolicyLoaded = true;
-      this.audioEnabled = await this.pref.get("audioEnabled", true) as boolean;
-      this.resMode = await this.pref.get("resMode", "maximum") as string;
-      this.receiverMac = await this.pref.get("receiverMac", "") as string;
+      this.audioEnabled = typeof saved.audioEnabled === "boolean" ? saved.audioEnabled : true;
+      this.fillScreen = typeof saved.fillScreen === "boolean" ? saved.fillScreen : false;
+      this.savedResMode = typeof saved.resMode === "string" ? saved.resMode : "maximum";
+      this.receiverMac = typeof saved.receiverMac === "string" ? saved.receiverMac : "";
       if (this.receiverMac.length === 0) {
         this.receiverMac = this.createReceiverMac();
-        await this.pref.put("receiverMac", this.receiverMac);
-        await this.pref.flush();
+        await store.put("receiverMac", this.receiverMac);
+        await store.flush();
       }
+    });
+  }
+
+  private async saveSetting(key: string, value: preferences.ValueType, label: string): Promise<boolean> {
+    this.settingsBusy = true;
+    try {
+      await usePreferences(getContext(this), async (store: preferences.Preferences) => {
+        await store.put(key, value);
+        await store.flush();
+      });
+      return true;
     } catch (e) {
-      const err = e as BusinessError;
-      hilog.warn(DOMAIN, TAG, "loadPrefs failed: " + err.message);
+      this.settingMessage(label + "保存失败，请重试");
+      return false;
+    } finally {
+      this.settingsBusy = false;
     }
   }
 
-  private async savePrefs(): Promise<void> {
-    if (this.pref === null) {
-      return;
+  private settingMessage(message: string): void {
+    this.pushLog(message);
+    if (this.pageOpen) this.getUIContext().getPromptAction().showToast({ message: message });
+  }
+
+  private async selectFillScreen(fill: boolean): Promise<void> {
+    if (this.settingsBusy || !this.pinPolicyLoaded || fill === this.fillScreen) return;
+    if (await this.saveSetting("fillScreen", fill, "画面适配")) this.fillScreen = fill;
+    this.resumeIfReady();
+  }
+
+  private async selectAudio(enabled: boolean): Promise<void> {
+    if (this.settingsBusy || !this.pinPolicyLoaded || enabled === this.audioEnabled) return;
+    if (await this.saveSetting("audioEnabled", enabled, "声音设置") && this.ownsReceiverWindow()) {
+      this.audioEnabled = enabled;
+      if (this.receiverPhase !== "STOPPED") {
+        if (libentry.setAudioEnabled(enabled)) {
+          this.pushLog(enabled ? "投屏声音已开启" : "本机已静音，投屏连接保持");
+        } else {
+          this.settingMessage("声音设置已保存，重新启动接收后生效");
+        }
+      }
     }
-    try {
-      await this.pref.put("audioEnabled", this.audioEnabled);
-      await this.pref.put("resMode", this.resMode);
-      await this.pref.flush();
-    } catch (e) {
-      const err = e as BusinessError;
-      hilog.warn(DOMAIN, TAG, "savePrefs failed: " + err.message);
-    }
+    this.resumeIfReady();
   }
 
   private pushLog(line: string): void {
@@ -218,12 +426,12 @@ struct Index {
   }
 
   private registerCallbacks(): void {
-    libentry.setCallbacks({
+    if (libentry.setCallbacks({
       onVideoInfo: (info: libentry.VideoInfo) => {
         if (info.width > 0 && info.height > 0) {
           this.surfaceAspect = info.width / info.height;
         }
-        this.pushLog("发送端显示尺寸 " + info.width + "x" + info.height + (info.isH265 === 1 ? " HEVC" : " H.264"));
+        this.pushLog("发送端显示尺寸 " + info.width + "x" + info.height + (info.isH265 ? " HEVC" : " H.264"));
       },
       onAudioFormat: (fmt: libentry.AudioFormat) => {
         this.pushLog("audio ct=" + fmt.ct + " " + fmt.sampleRate + "Hz x" + fmt.channels);
@@ -242,11 +450,13 @@ struct Index {
       onLog: (level: number, msg: string) => {
         this.pushLog(msg);
       }
-    });
+    })) {
+      this.callbackRegistration = ++latestCallbackRegistration;
+    }
   }
 
   private syncSession(mirroring: boolean = this.receiverPhase === "MIRRORING"): void {
-    if (this.receiverPhase === "STOPPED") return;
+    if (!this.ownsReceiverWindow() || this.receiverPhase === "STOPPED") return;
     // The connection and mirror callbacks can arrive in either order.
     this.connCount = libentry.getStats().connections;
     const next = sessionPhase(this.receiverPhase, this.connCount, mirroring);
@@ -265,7 +475,7 @@ struct Index {
       this.lastHeight = 0;
       this.offeredWidth = 0;
       this.offeredHeight = 0;
-      if (this.namePending) this.refreshReceiverName();
+      if (this.displayRestartPending || this.namePending) this.restartIfIdle();
     }
   }
 
@@ -297,12 +507,10 @@ struct Index {
   }
 
   private refreshReceiverName(): void {
+    if (!this.ownsReceiverWindow()) return;
     const name = this.configuredDeviceName();
     this.namePending = this.receiverPhase !== "STOPPED" && name !== this.requestedName;
-    if (this.namePending && libentry.getStats().connections === 0) {
-      this.stopReceiver();
-      this.startReceiver();
-    }
+    if (this.namePending) this.restartIfIdle();
   }
 
   private async authorizeReceiverName(): Promise<void> {
@@ -322,12 +530,31 @@ struct Index {
     }
   }
 
+  private bindSurface(): void {
+    if (!this.ownsReceiverWindow() || !this.receiverWindow?.canReceive) return;
+    try {
+      const id = this.xComponentController.getXComponentSurfaceId();
+      if (id.length > 0) {
+        const attached = libentry.setSurface(id);
+        this.pushLog(attached ? "已连接视频显示表面" : "连接视频显示表面失败");
+      }
+    } catch (e) {
+      this.pushLog("连接视频显示表面失败 " + (e as BusinessError).message);
+    }
+  }
+
   private startReceiver(): void {
-    if (!this.pinPolicyLoaded || this.savingPin) {
+    if (!this.ownsReceiverWindow()) return;
+    if (!this.pinPolicyLoaded) {
       this.statusText = "暂时无法读取连接配对设置，请重试";
       return;
     }
     if (this.receiverPhase !== "STOPPED") return;
+    if (!this.receiverWindow?.canReceive) {
+      this.resumePending = true;
+      return;
+    }
+    this.resumePending = false;
     hilog.info(0x0001, "HarmonyCast", "startReceiver clicked");
     /* Pin the advertised mode for this session. Viewport changes are local only;
      * XComponent stays mounted and onLoad rebinds if ArkUI replaces its surface. */
@@ -343,15 +570,7 @@ struct Index {
     this.offeredWidth = 0;
     this.offeredHeight = 0;
     this.surfaceAspect = advertised.w / advertised.h;
-    try {
-      const surfIdStr: string = this.xComponentController.getXComponentSurfaceId();
-      const surfaceIdNum: number = Number(surfIdStr);
-      const rc: number = libentry.setSurface(surfaceIdNum);
-      this.pushLog("setSurface(" + surfaceIdNum + ") = " + rc);
-    } catch (e) {
-      const err = e as BusinessError;
-      this.pushLog("setSurface failed: " + err.message);
-    }
+    this.bindSurface();
     hilog.info(0x0001, "HarmonyCast", "calling libentry.start");
     if (this.receiverMac.length === 0) {
       this.receiverMac = this.createReceiverMac();
@@ -364,15 +583,17 @@ struct Index {
       keyfile: getContext(this).filesDir + "/receiver.pem",
       width: advertised.w,
       height: advertised.h,
-      refreshRate: this.maxFps,
-      maxFps: this.maxFps,
-      h265: this.supportsHevc ? 1 : 0,
+      refreshRate: this.targetFps(),
+      maxFps: this.targetFps(),
+      h265: (this.resMode === "smooth" ? this.smoothHevc : this.supportsHevc) ? 1 : 0,
       audioEnabled: this.audioEnabled ? 1 : 0,
       pin: this.pinMode,
       logLevel: 2
     });
     hilog.info(0x0001, "HarmonyCast", "libentry.start returned " + rc);
     if (rc === 0) {
+      this.runningFps = this.targetFps();
+      this.displayRestartPending = false;
       this.receiverPhase = "WAITING";
       this.refreshDiscovery();
       this.pushLog("started " + advertised.w + "x" + advertised.h + " audio=" + (this.audioEnabled ? "on" : "off"));
@@ -383,14 +604,29 @@ struct Index {
     }
   }
 
-  private stopReceiver(): void {
+  private stopReceiver(reason: "manual" | "idle" | "reconnect" = "manual"): boolean {
+    const owner = this.receiverWindow;
+    if (owner === null || !this.ownsReceiverWindow() || (reason === "idle" && !libentry.stopIfIdle())) return false;
+    if (reason === "manual") owner.manuallyStopped = true;
+    this.resumePending = false;
+    if (reason !== "idle") libentry.stop();
+    this.resetStopped(reason === "manual" ? "用户停止接收" : "应用接收设置");
+    return true;
+  }
+
+  private resetStopped(reason: string): void {
+    this.receiverGeneration++;
+    this.displayRestartPending = false;
+    this.namePending = false;
     this.receiverPhase = "STOPPED";
     this.pairingPin = "";
     this.uiVisible = true;
     receiverRuntime.lifecycle.setActive(false);
-    libentry.stop();
     diagnostics.sample(libentry.getStats(), Date.now());
-    diagnostics.lastDisconnect = "用户停止接收";
+    diagnostics.lastDisconnect = reason;
+    this.frameCount = 0;
+    this.decodedCount = 0;
+    this.discoveryState = 0;
     this.serviceName = "";
     this.statusText = "已停止";
     this.clientName = "";
@@ -403,55 +639,97 @@ struct Index {
     this.nativeBusy = false;
     this.nativeMessage = "";
     this.lastNativeCompletedId = 0;
-    this.pushLog("用户停止接收");
+    this.pushLog(diagnostics.lastDisconnect);
   }
 
   private choosePairing(): void {
+    const generation = this.pageGeneration;
     this.getUIContext().getPromptAction().showActionMenu({
       title: "连接配对码",
       buttons: [{ text: PAIRING_MODES[0], color: "#2F6FED" },
         { text: PAIRING_MODES[1], color: "#2F6FED" }, { text: PAIRING_MODES[2], color: "#2F6FED" }]
     }).then((selection) => {
-      if (selection.index >= 0 && selection.index < PAIRING_MODES.length) this.setPairingMode(selection.index);
+      if (this.ownsReceiverWindow() && generation === this.pageGeneration && selection.index >= 0 &&
+        selection.index < PAIRING_MODES.length) this.setPairingMode(selection.index);
     }).catch(() => {});
   }
 
   private async setPairingMode(next: number): Promise<void> {
-    if (next === this.pinMode) return;
-    if (this.savingPin || !this.pinPolicyLoaded || !this.pref || libentry.getStats().connections > 0) return;
+    if (next === this.pinMode || this.settingsBusy || !this.pinPolicyLoaded ||
+      libentry.getStats().connections > 0) return;
     const restart = this.receiverPhase !== "STOPPED";
-    this.savingPin = true;
-    if (restart) this.stopReceiver();
-    try {
-      await this.pref.put("pinMode", next);
-      await this.pref.flush();
-      this.pinMode = next;
-    } catch (_) {
+    if (restart && !this.stopReceiver("idle")) {
+      this.settingMessage("正在处理连接，请在断开投屏后重试");
+      return;
+    }
+    if (restart) this.resumePending = true;
+    if (!await this.saveSetting("pinMode", next, "配对设置")) {
+      this.resumePending = false;
       this.pinPolicyLoaded = false;
       this.statusText = "配对设置保存失败，请重新启动接收";
-      this.getUIContext().getPromptAction().showToast({ message: this.statusText });
       return;
-    } finally {
-      this.savingPin = false;
     }
-    if (restart) this.startReceiver();
+    this.pinMode = next;
+    this.resumeIfReady();
   }
 
-  private selectResolution(mode: string): void {
-    if (mode === this.resMode || this.nativeBusy) {
-      return;
+  private async confirmClearPairedDevices(): Promise<void> {
+    if (this.confirmingClear || this.settingsBusy || libentry.getStats().connections > 0) return;
+    const generation = this.pageGeneration;
+    this.confirmingClear = true;
+    try {
+      const result = await this.getUIContext().getPromptAction().showDialog({
+        title: "清除所有已配对设备？",
+        message: "在首次连接输码模式下，原先已配对的设备下次投屏时需要重新输码。当前配对模式将保留。",
+        buttons: [{ text: "取消", color: "#999999" }, { text: "全部清除", color: "#CF4242" }]
+      });
+      if (result.index !== 1 || !this.ownsReceiverWindow() || generation !== this.pageGeneration) return;
+      if (this.settingsBusy || libentry.getStats().connections > 0) {
+        this.settingMessage("接收设置正在使用，请在断开投屏后重试");
+        return;
+      }
+      const cleared: boolean = libentry.clearPairedDevices(getContext(this).filesDir + "/receiver.pem");
+      this.settingMessage(cleared ? "已清除所有已配对设备" : "清除失败，请确认已断开投屏后重试");
+    } catch (e) {
+      this.settingMessage("清除失败，请重试");
+    } finally {
+      this.confirmingClear = false;
     }
+  }
+
+  private targetFps(): number {
+    return this.resMode === "smooth" ? this.smoothFps : this.maxFps;
+  }
+
+  private restartIfIdle(): boolean {
+    if (this.receiverPhase === "STOPPED" || !this.stopReceiver("idle")) return false;
+    this.startReceiver();
+    return true;
+  }
+
+  private async selectResolution(mode: string): Promise<void> {
+    if (this.settingsBusy || !this.pinPolicyLoaded || this.nativeBusy ||
+      (mode === this.resMode && mode === this.savedResMode)) return;
     const size = this.resChoices.find(choice => choice.id === mode);
     if (!size) return;
-    if (!libentry.setDisplaySize(size.w, size.h)) {
-      this.pushLog("分辨率保存失败，请重试");
-      return;
-    }
+    if (await this.saveSetting("resMode", mode, "分辨率")) this.applySavedResolution(mode, size);
+    this.resumeIfReady();
+  }
+
+  private applySavedResolution(mode: string, size: DisplayMode): void {
+    this.savedResMode = mode;
+    if (this.resMode === mode) return;
     this.resMode = mode;
     this.requestedWidth = size.w;
     this.requestedHeight = size.h;
-    this.savePrefs();
-    if (this.nativeReady && this.connCount > 0 && this.lastWidth > 0) {
+    this.nativeMessage = "";
+    if (!this.ownsReceiverWindow() || this.receiverPhase === "STOPPED") return;
+    // A live update only carries dimensions. Keep the previous handshake
+    // intact until the service can start with the new rate and codec flags.
+    this.displayRestartPending = this.targetFps() !== this.runningFps || !libentry.setDisplaySize(size.w, size.h);
+    if (this.displayRestartPending) {
+      this.restartIfIdle();
+    } else if (this.nativeReady && this.connCount > 0 && this.lastWidth > 0) {
       this.negotiateResolution();
     } else {
       this.pushLog("目标已保存 " + size.w + "x" + size.h + "，下次连接生效");
@@ -459,7 +737,7 @@ struct Index {
   }
 
   private negotiateResolution(): void {
-    if (this.nativeBusy || !this.nativeReady || this.connCount === 0 || this.lastWidth <= 0) return;
+    if (this.settingsBusy || this.displayRestartPending || this.nativeBusy || !this.nativeReady || this.connCount === 0 || this.lastWidth <= 0) return;
     const result: number = libentry.requestDisplayUpdate(this.requestedWidth, this.requestedHeight);
     if (result === 0) {
       this.nativeBusy = true;
@@ -472,8 +750,11 @@ struct Index {
   }
 
   private negotiationText(): string {
+    if (!this.pinPolicyLoaded) return "接收设置尚未就绪。";
+    if (this.settingsBusy) return "正在读取或保存设置…";
+    if (this.displayRestartPending) return "目标已保存，当前投屏结束后将按新配置启动接收，也可选择重连应用。";
     if (this.nativeBusy) return "正在请求 Mac 调整分辨率…";
-    if (this.connCount === 0) return "目标已保存，连接时请求生效。";
+    if (this.connCount === 0) return "下次连接将请求此目标。";
     if (!this.nativeReady) return "当前连接暂未提供即时协商通道。目标留给下次连接，也可选择重连应用。";
     if (this.nativeMessage.length > 0) return this.nativeMessage;
     return "支持原生即时协商；选择分辨率后请求 Mac 调整，画面可能短暂重排。";
@@ -483,6 +764,9 @@ struct Index {
     if (this.receiverPhase === "STOPPED" || this.connCount === 0 || this.nativeBusy) {
       return;
     }
+    const generation = this.pageGeneration;
+    const receiverGeneration = this.receiverGeneration;
+    const session = libentry.getStats().nativeSession;
     this.getUIContext().getPromptAction().showDialog({
       title: "断开并应用分辨率？",
       message: "目标 " + this.requestedWidth + " x " + this.requestedHeight +
@@ -490,8 +774,11 @@ struct Index {
         (this.serviceName ? "“" + this.serviceName + "”" : "本设备") + "。实际接收尺寸由发送端协商决定。",
       buttons: [{ text: "取消", color: "#999999" }, { text: "断开并应用", color: "#2F6FED" }]
     }).then((result) => {
-      if (result.index === 1 && this.receiverPhase !== "STOPPED" && this.connCount > 0) {
-        this.stopReceiver();
+      const stats = libentry.getStats();
+      if (result.index === 1 && this.ownsReceiverWindow() && generation === this.pageGeneration && !this.settingsBusy &&
+        this.receiverGeneration === receiverGeneration && this.receiverPhase !== "STOPPED" &&
+        stats.connections > 0 && stats.nativeSession === session) {
+        this.stopReceiver("reconnect");
         this.startReceiver();
       }
     }).catch((e: BusinessError) => {
@@ -510,16 +797,14 @@ struct Index {
       clearInterval(this.timer);
     }
     this.timer = setInterval(() => {
+      if (!this.ownsReceiverWindow()) return;
       const stats: libentry.CastStats = libentry.getStats();
+      if ((this.displayRestartPending || this.namePending) && stats.connections === 0 && this.restartIfIdle()) return;
       if (this.receiverPhase !== "STOPPED") {
         this.refreshDiscovery();
       }
       this.pairingPin = this.pinMode !== 0 && this.receiverPhase !== "STOPPED" ? libentry.getPairingPin() : "";
       diagnostics.sample(stats, Date.now());
-      this.diagnosticSummary = diagnostics.describe(receiverRuntime.lifecycle.state);
-      this.diagnosticEvents = diagnostics.events.slice().reverse();
-      this.requestedWidth = stats.requestedWidth;
-      this.requestedHeight = stats.requestedHeight;
       this.offeredWidth = stats.offeredWidth;
       this.offeredHeight = stats.offeredHeight;
       this.nativeReady = stats.nativeReady;
@@ -541,29 +826,56 @@ struct Index {
       this.decodedCount = stats.decodedFrames;
       this.lastWidth = stats.width;
       this.lastHeight = stats.height;
+      this.refreshDiagnostics();
     }, 500);
   }
 
+  private refreshDiagnostics(): void {
+    if (!this.uiVisible || !this.diagnosticsVisible || !this.ownsReceiverWindow()) return;
+    this.diagnosticSummary = diagnostics.describe(receiverRuntime.lifecycle.state);
+    if (this.displayedEventRevision !== diagnostics.eventRevision) {
+      this.diagnosticEvents = diagnostics.events.slice().reverse();
+      this.displayedEventRevision = diagnostics.eventRevision;
+    }
+  }
+
+  private toggleDiagnostics(): void {
+    this.diagnosticsVisible = !this.diagnosticsVisible;
+    this.settingsVisible = false;
+    this.refreshDiagnostics();
+  }
+
   private async exportDiagnostics(): Promise<void> {
-    if (this.exporting) return;
+    if (this.exporting || !this.ownsReceiverWindow()) return;
     this.exporting = true;
-    const snapshot = diagnostics.exportReport(receiverRuntime.lifecycle.state, deviceInfo.sdkApiVersion);
+    const generation = this.pageGeneration;
+    const current = (): boolean => this.ownsReceiverWindow() && this.pageGeneration === generation;
     try {
+      const snapshot = diagnostics.exportReport(receiverRuntime.lifecycle.state, deviceInfo.sdkApiVersion);
       const context = this.getUIContext().getHostContext();
       if (context === undefined) throw new Error("窗口上下文尚未就绪");
       const view = new picker.DocumentViewPicker(context);
-      const uris = await view.save({ newFileNames: ["FlowCast-diagnostics-" + Date.now() + ".json"],
-        fileSuffixChoices: ["JSON|.json"] });
+      const deferCreation = deviceInfo.sdkApiVersion >= 23 &&
+        canIUse("SystemCapability.FileManagement.UserFileService.FolderSelection");
+      const options = deferCreation ? new DeferredDocumentSaveOptions() : new picker.DocumentSaveOptions();
+      options.newFileNames = ["FlowCast-diagnostics-" + Date.now() + ".json"];
+      options.fileSuffixChoices = ["JSON|.json"];
+      const uris = await view.save(options);
+      if (!current()) return;
       if (uris.length === 0) { this.pushLog("诊断导出已取消"); return; }
-      const file = await fileIo.open(uris[0], fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
-      try { await fileIo.write(file.fd, snapshot); } finally { await fileIo.close(file); }
-      this.pushLog("诊断报告已导出");
-      this.getUIContext().getPromptAction().showToast({ message: "诊断报告已导出" });
+      const writing = previousDiagnosticWrite.then(async () => {
+        if (!current()) return;
+        const saved = await writeDiagnosticFile(uris[0], snapshot);
+        if (current()) this.settingMessage(saved ? "诊断报告已导出" : "诊断报告未保存，请选择新文件名另存");
+      });
+      previousDiagnosticWrite = writing.catch(() => {});
+      await writing;
     } catch (e) {
-      const err = e as BusinessError;
-      this.pushLog("诊断导出失败 code=" + err.code);
-      this.getUIContext().getPromptAction().showToast({ message: "导出未完成 code=" + err.code });
-    } finally { this.exporting = false; }
+      const code = (e as BusinessError).code;
+      if (current()) this.settingMessage("诊断导出未完成，请另存为新文件" + (typeof code === "number" ? " code=" + code : ""));
+    } finally {
+      if (current()) this.exporting = false;
+    }
   }
 
   @Builder
@@ -571,13 +883,15 @@ struct Index {
     Column({ space: 12 }) {
       Text("连接诊断").fontSize(20).fontColor(Color.White)
       Text(this.diagnosticSummary).fontSize(13).fontColor("#DDDDDD").width("100%")
-      Text("前台投屏自动保持亮屏；停止后恢复窗口原设置。后台任务受系统管理，以此页实际状态为准。")
+      Text("前台投屏时保持亮屏。手机退到后台会断开投屏，返回应用后可重新连接。")
         .fontSize(12).fontColor("#AAAAAA").width("100%")
       Flex({ wrap: FlexWrap.Wrap }) {
-        Button(this.exporting ? "正在导出" : "导出脱敏诊断")
+        Button(this.exporting ? "正在导出" : "另存诊断报告")
           .enabled(!this.exporting).onClick(() => this.exportDiagnostics())
           .margin({ right: 8, bottom: 8 })
-        Button("重试会话资源").onClick(() => receiverRuntime.lifecycle.retry())
+        Button("重试会话资源").onClick(() => {
+          if (this.ownsReceiverWindow()) receiverRuntime.lifecycle.retry();
+        })
           .margin({ right: 8, bottom: 8 })
       }
       Text("最近事件（最多80条；不导出设备名称、网络地址或密钥）")
@@ -593,8 +907,12 @@ struct Index {
     Column({ space: 10 }) {
       Button("连接配对码 · " + PAIRING_MODES[this.pinMode])
         .backgroundColor(this.pinMode !== 0 ? "#2F6FED" : "#33FFFFFF")
-        .enabled(this.pinPolicyLoaded && !this.savingPin && this.connCount === 0)
+        .enabled(this.pinPolicyLoaded && !this.settingsBusy && !this.confirmingClear && this.connCount === 0)
         .onClick(() => this.choosePairing())
+      Button("清除已配对设备")
+        .backgroundColor("#33FFFFFF")
+        .enabled(!this.settingsBusy && !this.confirmingClear && this.connCount === 0)
+        .onClick(() => this.confirmClearPairedDevices())
       Text(this.connCount > 0 ? "断开投屏后可更改配对设置。" :
         this.pinMode === 2 ? "每次开始投屏，都需在发送设备上输入本机显示的新四位码。" :
         this.pinMode === 1 ? "首次连接时输入四位码，已配对的设备可直接重连。" : "同一局域网的设备可直接投屏。")
@@ -606,13 +924,8 @@ struct Index {
           .fontSize(15)
           .fontColor("#EEEEEE")
         Toggle({ type: ToggleType.Switch, isOn: this.audioEnabled })
-          .onChange((isOn: boolean) => {
-            if (libentry.setAudioEnabled(isOn)) {
-              this.audioEnabled = isOn;
-              this.savePrefs();
-              this.pushLog(isOn ? "投屏声音已开启" : "本机已静音，投屏连接保持");
-            }
-          })
+          .enabled(this.pinPolicyLoaded && !this.settingsBusy)
+          .onChange((isOn: boolean) => this.selectAudio(isOn))
         Text(this.audioEnabled ? "开" : "关")
           .fontSize(13)
           .fontColor("#AAAAAA")
@@ -636,7 +949,7 @@ struct Index {
             .height(32)
             .backgroundColor(this.resMode === item.id ? "#2F6FED" : "#33FFFFFF")
             .onClick(() => this.selectResolution(item.id))
-            .enabled(!this.nativeBusy)
+            .enabled(this.pinPolicyLoaded && !this.settingsBusy && !this.nativeBusy)
         }, (item: DisplayMode) => item.id)
       }
       .width("100%")
@@ -657,12 +970,12 @@ struct Index {
           Button("原生协商（不断开）")
             .fontSize(13)
             .margin({ right: 8, bottom: 8 })
-            .enabled(this.nativeReady && !this.nativeBusy && this.lastWidth > 0)
+            .enabled(!this.settingsBusy && !this.displayRestartPending && this.nativeReady && !this.nativeBusy && this.lastWidth > 0)
             .onClick(() => this.negotiateResolution())
           Button("重连应用")
             .fontSize(13)
             .backgroundColor("#33FFFFFF")
-            .enabled(!this.nativeBusy)
+            .enabled(!this.settingsBusy && !this.nativeBusy)
             .onClick(() => this.applyResolutionNow())
         }
       }
@@ -672,12 +985,14 @@ struct Index {
           .fontSize(13)
           .margin({ right: 8, bottom: 8 })
           .backgroundColor(this.fillScreen ? "#33FFFFFF" : "#2F6FED")
-          .onClick(() => { this.fillScreen = false; })
+          .enabled(this.pinPolicyLoaded && !this.settingsBusy)
+          .onClick(() => this.selectFillScreen(false))
         Button("铺满裁剪")
           .fontSize(13)
           .margin({ right: 8, bottom: 8 })
           .backgroundColor(this.fillScreen ? "#2F6FED" : "#33FFFFFF")
-          .onClick(() => { this.fillScreen = true; })
+          .enabled(this.pinPolicyLoaded && !this.settingsBusy)
+          .onClick(() => this.selectFillScreen(true))
         Button("隐藏面板")
           .fontSize(13)
           .enabled(this.receiverPhase === "MIRRORING")
@@ -689,7 +1004,8 @@ struct Index {
         .fontColor("#AAAAAA")
         .width("100%")
 
-      Text("本机屏幕 " + this.deviceSizeText + "。自动使用最高可接收分辨率。Mac 决定可选缩放档位，较大的输入会缩放到本机屏幕。超过 1080p 像素量最高 30 fps，其余最高 " + this.maxFps + " fps。")
+      Text("本机屏幕 " + this.deviceSizeText + "。自动选择最高分辨率。流畅优先在 1080p 像素量以内优先选择支持 60 fps 的尺寸。当前目标最高 " +
+        (this.requestedWidth * this.requestedHeight > 1920 * 1080 ? 30 : this.targetFps()) + " fps，实际尺寸和帧率由发送端协商。")
         .fontSize(11)
         .fontColor("#999999")
         .width("100%")
@@ -716,18 +1032,7 @@ struct Index {
           .width("100%")
           .height("100%")
           .backgroundColor(Color.Black)
-          .onLoad(() => {
-            // Rebind if ArkUI recreates the surface during a layout change.
-            try {
-              const id: string = this.xComponentController.getXComponentSurfaceId();
-              if (id.length > 0) {
-                libentry.setSurface(Number(id));
-              }
-            } catch (e) {
-              const err = e as BusinessError;
-              hilog.warn(DOMAIN, TAG, "onLoad setSurface failed: " + err.message);
-            }
-          })
+          .onLoad(() => this.bindSurface())
       }
 
       if (this.uiVisible) {
@@ -749,7 +1054,7 @@ struct Index {
               Button("启动接收")
                 .margin({ right: 8, bottom: 8 })
                 .onClick(() => this.initAndStart())
-                .enabled(this.receiverPhase === "STOPPED" && !this.savingPin)
+                .enabled(this.receiverPhase === "STOPPED" && !this.settingsBusy)
               Button("停止")
                 .margin({ right: 8, bottom: 8 })
                 .onClick(() => this.stopReceiver())
@@ -808,10 +1113,7 @@ struct Index {
             }
             Button("诊断")
               .backgroundColor("#33FFFFFF")
-              .onClick(() => {
-                this.diagnosticsVisible = !this.diagnosticsVisible;
-                this.settingsVisible = false;
-              })
+              .onClick(() => this.toggleDiagnostics())
           }
           .padding({ left: 28, right: 28, top: 40, bottom: 32 })
           .width("100%")

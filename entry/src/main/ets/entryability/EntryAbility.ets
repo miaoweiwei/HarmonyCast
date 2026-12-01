@@ -10,21 +10,22 @@ const DOMAIN: number = 0x0001;
 const TAG: string = 'HarmonyCast';
 
 export default class EntryAbility extends UIAbility {
+  private abilityForeground: boolean = true;
+
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'EntryAbility onCreate');
   }
 
   onDestroy(): void {
-    receiverRuntime.destroy();
-    libentry.stop();
+    if (receiverRuntime.destroy(this.context)) libentry.stop();
     hilog.info(DOMAIN, TAG, 'EntryAbility onDestroy');
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
     hilog.info(DOMAIN, TAG, 'onWindowStageCreate');
+    let mainWindow: window.Window | null = null;
     try {
-      const mainWindow: window.Window = windowStage.getMainWindowSync();
-      receiverRuntime.attach(this.context, mainWindow);
+      mainWindow = windowStage.getMainWindowSync();
       mainWindow.setWindowLayoutFullScreen(true).catch((err: BusinessError) => {
         hilog.warn(DOMAIN, TAG, 'fullscreen: %{public}s', err.message);
       });
@@ -38,6 +39,7 @@ export default class EntryAbility extends UIAbility {
       const err = e as BusinessError;
       hilog.warn(DOMAIN, TAG, 'window configuration: %{public}s', err.message);
     }
+    if (receiverRuntime.attach(this.context, mainWindow, this.abilityForeground)) libentry.stop();
     windowStage.loadContent('pages/Index', (err) => {
       if (err.code) {
         hilog.error(DOMAIN, TAG, 'loadContent failed: %{public}s', JSON.stringify(err));
@@ -49,16 +51,19 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageDestroy(): void {
+    if (receiverRuntime.destroy(this.context)) libentry.stop();
     hilog.info(DOMAIN, TAG, 'onWindowStageDestroy');
   }
 
   onForeground(): void {
-    receiverRuntime.foreground(true);
+    this.abilityForeground = true;
+    receiverRuntime.foreground(true, this.context);
     hilog.info(DOMAIN, TAG, 'onForeground');
   }
 
   onBackground(): void {
-    receiverRuntime.foreground(false);
+    this.abilityForeground = false;
+    receiverRuntime.foreground(false, this.context);
     hilog.info(DOMAIN, TAG, 'onBackground');
   }
 

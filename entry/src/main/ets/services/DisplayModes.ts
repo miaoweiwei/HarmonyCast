@@ -11,11 +11,14 @@ export interface DisplayCapabilities {
   choices: DisplayMode[];
   maxFps: number;
   hevc: boolean;
+  smoothFps: number;
+  smoothHevc: boolean;
 }
 
 export type DecoderProbe = (w: number, h: number, fps: number, hevc: boolean) => boolean;
 
-export function detectDisplayModes(width: number, height: number, supports: DecoderProbe): DisplayCapabilities {
+export function detectDisplayModes(width: number, height: number, supports: DecoderProbe,
+  display60: boolean): DisplayCapabilities {
   // "auto" is the persisted id of the original 本机屏幕 setting.
   const candidates: DisplayMode[] = [
     { id: "auto", label: "本机屏幕", w: width, h: height },
@@ -26,17 +29,25 @@ export function detectDisplayModes(width: number, height: number, supports: Deco
   ];
   const choices = candidates.filter(mode => mode.w > 0 && mode.h > 0 &&
     supports(mode.w, mode.h, 30, false));
-  if (choices.length === 0) return { choices: [], maxFps: 30, hevc: false };
+  if (choices.length === 0) return { choices: [], maxFps: 30, hevc: false, smoothFps: 30, smoothHevc: false };
 
-  // The service's FPS base and HEVC feature bit are shared across live size
-  // changes. Keep them valid for every offered mode, including the native screen.
-  const area1080 = 1920 * 1080;
-  const maxFps = choices.every(mode => mode.w * mode.h > area1080 || supports(mode.w, mode.h, 60, false)) ? 60 : 30;
-  const hevc = choices.every(mode => supports(mode.w, mode.h, mode.w * mode.h > area1080 ? 30 : maxFps, true));
-  let largest = choices[0];
-  for (const mode of choices) {
-    if (mode.w * mode.h > largest.w * largest.h) largest = mode;
-  }
-  choices.unshift({ id: "maximum", label: "自动", w: largest.w, h: largest.h });
-  return { choices: choices, maxFps: maxFps, hevc: hevc };
+  const area = (mode: DisplayMode): number => mode.w * mode.h;
+  const largest = (modes: DisplayMode[]): DisplayMode =>
+    modes.reduce((best, mode) => area(mode) > area(best) ? mode : best);
+  const low = choices.filter(mode => area(mode) <= 1920 * 1080);
+  const fast = low.filter(mode => supports(mode.w, mode.h, 60, false));
+  const smoothFast = display60 ? fast : [];
+  const smallest = choices.reduce((best, mode) => area(mode) < area(best) ? mode : best);
+  const smooth = smoothFast.length > 0 ? largest(smoothFast) : low.length > 0 ? largest(low) : smallest;
+  const maximum = largest(choices);
+
+  // The legacy modes share one service configuration for live size changes.
+  // Smooth can start a new configuration if only some sizes support 60 fps.
+  const maxFps = fast.length === low.length ? 60 : 30;
+  const hevc = choices.every(mode => supports(mode.w, mode.h, area(mode) > 1920 * 1080 ? 30 : maxFps, true));
+  const smoothFps = smoothFast.length > 0 ? 60 : 30;
+  const smoothHevc = smoothFps === maxFps ? hevc : supports(smooth.w, smooth.h, smoothFps, true);
+  choices.unshift({ id: "maximum", label: "自动", w: maximum.w, h: maximum.h },
+    { id: "smooth", label: "流畅优先", w: smooth.w, h: smooth.h });
+  return { choices: choices, maxFps: maxFps, hevc: hevc, smoothFps: smoothFps, smoothHevc: smoothHevc };
 }

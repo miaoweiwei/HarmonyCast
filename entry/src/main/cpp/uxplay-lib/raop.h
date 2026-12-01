@@ -121,6 +121,8 @@ struct raop_callbacks_s {
     void  (*get_custom_profile) (void *cls, const char **custom_profile);
     /* Optional snapshot for the next /info handshake; does not alter live video. */
     void  (*get_display_size) (void *cls, unsigned short *width, unsigned short *height);
+    /* Includes preflight connections. Returning false on open declines admission. */
+    bool  (*transport_connection) (void *cls, bool opened);
 };
 
 typedef struct raop_callbacks_s raop_callbacks_t;

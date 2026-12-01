@@ -34,6 +34,7 @@ export class Diagnostics {
   stats: CastStats | null = null;
   rates: FrameRates = new FrameRates();
   events: string[] = [];
+  eventRevision: number = 0;
   lastDisconnect: string = '尚未观察到连接结束';
   lastEventClose: string = '尚未观察到事件通道结束';
   private closeCount: number = 0;
@@ -44,6 +45,7 @@ export class Diagnostics {
     const safe = redact(message);
     this.events.push(new Date().toISOString() + ' ' + safe);
     if (this.events.length > 80) this.events.shift();
+    this.eventRevision++;
     return safe;
   }
 

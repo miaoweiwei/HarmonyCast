@@ -8,48 +8,88 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { SessionLifecycle } from './SessionLifecycle';
 import type { SessionResources } from './SessionLifecycle';
 import { diagnostics } from './Diagnostics';
+import libentry from 'libentry.so';
 
-export class ReceiverRuntime implements SessionResources {
-  lifecycle: SessionLifecycle = new SessionLifecycle(this, (message: string) => {
-    hilog.info(0x0001, 'HarmonyCast', '%{public}s', diagnostics.event(message));
-  });
-  private context: common.UIAbilityContext | null = null;
-  private mainWindow: window.Window | null = null;
-  private originalKeep: boolean = false;
+// API 26 adds the optional detail code to the cancellation notice.
+interface TaskCancellation extends backgroundTaskManager.ContinuousTaskCancelInfo {
+  detailedReason?: number;
+}
+
+export class ReceiverWindow implements SessionResources {
+  readonly context: common.UIAbilityContext;
+  readonly mainWindow: window.Window | null;
+  manuallyStopped: boolean = false;
+  private readonly lifecycle: SessionLifecycle;
+  private readonly restoreOff: WeakSet<window.Window>;
+  private originalKeep: boolean | null = null;
   private media: avSession.AVSession | null = null;
   private taskGranted: boolean = false;
-  private listening: boolean = false;
-  private onCancel = (info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
-    this.lifecycle.cancelled(info.id, '后台任务被系统取消，原因码 ' + info.reason + '，细分 ' + info.detailedReason);
+  private receivingAllowed: boolean;
+  private availabilityListener: ((allowed: boolean) => void) | null = null;
+  private unsubscribe: Array<() => void> = [];
+  private onCancel = (info: TaskCancellation): void => {
+    if (!this.lifecycle.ownsResources(this)) return;
+    const detail = info.detailedReason === undefined ? '' : '，细分 ' + info.detailedReason;
+    this.lifecycle.cancelled(info.id, '后台任务被系统取消，原因码 ' + info.reason + detail);
   };
   private onSuspend = (info: backgroundTaskManager.ContinuousTaskSuspendInfo): void => {
+    if (!this.lifecycle.ownsResources(this)) return;
     this.lifecycle.suspended(info.continuousTaskId, info.suspendState, '后台任务暂停，原因码 ' + info.suspendReason);
   };
 
   private onActive = (info: backgroundTaskManager.ContinuousTaskActiveInfo): void => {
+    if (!this.lifecycle.ownsResources(this)) return;
     this.lifecycle.suspended(info.id, false, '');
   };
 
-  attach(context: common.UIAbilityContext, mainWindow: window.Window): void {
+  constructor(context: common.UIAbilityContext, mainWindow: window.Window | null,
+    lifecycle: SessionLifecycle, restoreOff: WeakSet<window.Window>, foreground: boolean) {
     this.context = context;
     this.mainWindow = mainWindow;
-    this.originalKeep = mainWindow.getWindowProperties().isKeepScreenOn;
-    if (deviceInfo.sdkApiVersion >= 20 && !this.listening) {
+    this.lifecycle = lifecycle;
+    this.restoreOff = restoreOff;
+    this.receivingAllowed = foreground || deviceInfo.deviceType !== 'phone';
+  }
+
+  get canReceive(): boolean { return this.receivingAllowed; }
+
+  onAvailabilityChange(listener: (allowed: boolean) => void): () => void {
+    this.availabilityListener = listener;
+    return () => {
+      if (this.availabilityListener === listener) this.availabilityListener = null;
+    };
+  }
+
+  attachListeners(): void {
+    if (deviceInfo.sdkApiVersion >= 20) {
       try {
         backgroundTaskManager.on('continuousTaskCancel', this.onCancel);
+        this.unsubscribe.push(() => backgroundTaskManager.off('continuousTaskCancel', this.onCancel));
         backgroundTaskManager.on('continuousTaskSuspend', this.onSuspend);
+        this.unsubscribe.push(() => backgroundTaskManager.off('continuousTaskSuspend', this.onSuspend));
         backgroundTaskManager.on('continuousTaskActive', this.onActive);
-        this.listening = true;
+        this.unsubscribe.push(() => backgroundTaskManager.off('continuousTaskActive', this.onActive));
       } catch (e) { this.logError('后台任务通知注册', e as BusinessError); }
     }
   }
 
   foreground(value: boolean): void {
     this.lifecycle.setForeground(value);
-    if (value && this.context !== null && deviceInfo.sdkApiVersion >= 20) {
+    // UIAbility background means the interface is no longer visible. A split-screen
+    // focus change alone never comes through this callback.
+    if (deviceInfo.deviceType === 'phone' && this.receivingAllowed !== value) {
+      this.receivingAllowed = value;
+      if (!value) {
+        this.lifecycle.setActive(false);
+        libentry.stop();
+      }
+      this.availabilityListener?.(value);
+    }
+    if (value && this.lifecycle.ownsResources(this) && deviceInfo.sdkApiVersion >= 20) {
       const queriedId = this.lifecycle.state.taskId;
+      if (queriedId < 0) return;
       backgroundTaskManager.getAllContinuousTasks(this.context, true).then((tasks) => {
-        if (queriedId < 0 || queriedId !== this.lifecycle.state.taskId) return;
+        if (!this.lifecycle.ownsResources(this) || queriedId !== this.lifecycle.state.taskId) return;
         let found = false;
         for (const task of tasks) {
           if (task.continuousTaskId === queriedId) {
@@ -64,7 +104,6 @@ export class ReceiverRuntime implements SessionResources {
 
   async start(): Promise<number> {
     const context = this.context;
-    if (context === null) throw new Error('窗口上下文尚未就绪');
     if (this.taskGranted || this.media !== null) await this.stop(-1);
     try {
       // This represents the real incoming video, not silent audio or a synthetic player.
@@ -108,7 +147,6 @@ export class ReceiverRuntime implements SessionResources {
   async stop(id: number): Promise<void> {
     if (id >= 0 || this.taskGranted) {
       const context = this.context;
-      if (context === null) throw new Error('清理后台任务所需上下文不可用');
       try {
         if (id >= 0 && deviceInfo.sdkApiVersion >= 15) await backgroundTaskManager.stopBackgroundRunning(context, id);
         else await backgroundTaskManager.stopBackgroundRunning(context);
@@ -133,32 +171,35 @@ export class ReceiverRuntime implements SessionResources {
     const win = this.mainWindow;
     if (win === null) return null;
     try {
+      const current = win.getWindowProperties().isKeepScreenOn;
+      // If a previous stage's restore failed, the on value still belongs to us.
+      if (this.originalKeep === null) this.originalKeep = current && !this.restoreOff.has(win);
       const desired = enabled || this.originalKeep;
-      if (win.getWindowProperties().isKeepScreenOn !== desired) {
+      if (current !== desired) {
+        if (!this.originalKeep) this.restoreOff.add(win);
         await win.setWindowKeepScreenOn(desired);
         diagnostics.event('窗口保持亮屏=' + desired);
       }
-      return win.getWindowProperties().isKeepScreenOn;
     } catch (e) {
       this.logError('窗口亮屏设置', e as BusinessError);
-      try { return win.getWindowProperties().isKeepScreenOn; }
-      catch (readError) { this.logError('读取窗口亮屏状态', readError as BusinessError); return null; }
+    }
+    try {
+      const actual = win.getWindowProperties().isKeepScreenOn;
+      if (!actual) this.restoreOff.delete(win);
+      return actual;
+    } catch (e) {
+      this.logError('读取窗口亮屏状态', e as BusinessError);
+      return null;
     }
   }
 
-  destroy(): void {
-    this.lifecycle.setActive(false);
-    this.lifecycle.settled().then(() => {
-      if (this.lifecycle.state.taskState === 'release_failed') return;
-      if (this.listening) {
-        backgroundTaskManager.off('continuousTaskCancel', this.onCancel);
-        backgroundTaskManager.off('continuousTaskSuspend', this.onSuspend);
-        backgroundTaskManager.off('continuousTaskActive', this.onActive);
-        this.listening = false;
-      }
-      this.mainWindow = null;
-      this.context = null;
-    }).catch((e: BusinessError) => this.logError('销毁会话资源', e));
+  detachListeners(): void {
+    this.availabilityListener = null;
+    for (const off of this.unsubscribe) {
+      try { off(); }
+      catch (e) { this.logError('移除后台任务通知', e as BusinessError); }
+    }
+    this.unsubscribe = [];
   }
 
   private async releaseMedia(): Promise<void> {
@@ -172,6 +213,42 @@ export class ReceiverRuntime implements SessionResources {
 
   private logError(operation: string, error: BusinessError): void {
     hilog.warn(0x0001, 'HarmonyCast', '%{public}s', diagnostics.event(operation + ' code=' + error.code + ' ' + error.message));
+  }
+}
+
+export class ReceiverRuntime {
+  readonly lifecycle: SessionLifecycle = new SessionLifecycle(null, (message: string) => {
+    hilog.info(0x0001, 'HarmonyCast', '%{public}s', diagnostics.event(message));
+  });
+  private attached: ReceiverWindow | null = null;
+  private readonly restoreOff: WeakSet<window.Window> = new WeakSet<window.Window>();
+
+  get currentWindow(): ReceiverWindow | null { return this.attached; }
+
+  attach(context: common.UIAbilityContext, mainWindow: window.Window | null, foreground: boolean = true): boolean {
+    if (this.attached !== null && this.attached.mainWindow === mainWindow && this.attached.context === context) return false;
+    const next = new ReceiverWindow(context, mainWindow, this.lifecycle, this.restoreOff, foreground);
+    const previous = this.attached;
+    this.attached = next;
+    this.lifecycle.replaceWindow(next);
+    if (!foreground) this.lifecycle.setForeground(false);
+    previous?.detachListeners();
+    next.attachListeners();
+    return previous !== null;
+  }
+
+  foreground(value: boolean, context?: common.UIAbilityContext): void {
+    const current = this.attached;
+    if (current !== null && (context === undefined || current.context === context)) current.foreground(value);
+  }
+
+  destroy(context?: common.UIAbilityContext): boolean {
+    const current = this.attached;
+    if (current === null || (context !== undefined && current.context !== context)) return false;
+    this.attached = null;
+    this.lifecycle.replaceWindow(null);
+    current.detachListeners();
+    return true;
   }
 }
 

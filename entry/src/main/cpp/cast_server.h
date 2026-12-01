@@ -25,9 +25,15 @@ typedef struct cast_config_s {
 /* 0 on success, negative on failure. */
 int cast_start(const cast_config_t *config);
 void cast_stop(void);
+/* Check and close transport admission atomically. Returns 1 only if it stopped. */
+int cast_stop_if_idle(void);
+int cast_is_idle_for_restart(void);
 int cast_is_running(void);
 /* Returns 1 for a current four-digit challenge, otherwise writes an empty string. */
 int cast_copy_pairing_pin(char out[5]);
+/* Forget every saved sender for this base keyfile. Returns 1 on success
+ * (including an empty registry), 0 on storage errors or a connected transport. */
+int cast_clear_paired_devices(const char *keyfile);
 /* Update only the next /info handshake; the current media session stays intact. */
 int cast_set_display_size(int width, int height);
 void cast_get_display_sizes(int *requested_width, int *requested_height,

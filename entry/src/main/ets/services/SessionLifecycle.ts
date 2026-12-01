@@ -22,16 +22,31 @@ interface TaskNotice {
 // A single serialized resource owner: a late grant must be released after Stop.
 export class SessionLifecycle {
   state: LifecycleState = new LifecycleState();
-  private resources: SessionResources;
+  private resources: SessionResources | null;
+  private requestedResources: SessionResources | null;
   private event: (message: string) => void;
   private queue: Promise<void> = Promise.resolve();
   private owned: boolean = false;
   private blocked: boolean = false;
   private grantNotices: Map<number, TaskNotice> = new Map();
 
-  constructor(resources: SessionResources, event: (message: string) => void) {
+  constructor(resources: SessionResources | null, event: (message: string) => void) {
     this.resources = resources;
+    this.requestedResources = resources;
     this.event = event;
+  }
+
+  replaceWindow(resources: SessionResources | null): void {
+    this.requestedResources = resources;
+    if (this.state.active) this.event('投屏会话结束');
+    this.state.active = false;
+    this.state.foreground = true;
+    this.blocked = false;
+    this.schedule();
+  }
+
+  ownsResources(resources: SessionResources): boolean {
+    return resources === this.requestedResources && resources === this.resources;
   }
 
   setActive(active: boolean): void {
@@ -98,9 +113,9 @@ export class SessionLifecycle {
 
   settled(): Promise<void> { return this.queue; }
 
-  private async release(): Promise<boolean> {
+  private async release(resources: SessionResources): Promise<boolean> {
     try {
-      await this.resources.stop(this.state.taskId);
+      await resources.stop(this.state.taskId);
       this.owned = false;
       this.state.taskId = -1;
       this.state.taskState = 'idle';
@@ -116,20 +131,36 @@ export class SessionLifecycle {
 
   private schedule(): void {
     this.queue = this.queue.then(async () => {
-      this.state.keepScreenOn = await this.resources.keepScreenOn(this.state.active && this.state.foreground);
+      // Platform calls may still be using the retiring ability. Release through
+      // that same window and context before handing this queue to its successor.
+      if (this.resources !== this.requestedResources) {
+        if (this.resources !== null) {
+          this.state.keepScreenOn = await this.resources.keepScreenOn(false);
+          if (!await this.release(this.resources)) return;
+        }
+        this.resources = this.requestedResources;
+        this.blocked = false;
+      }
+      const resources = this.resources;
+      if (resources === null) {
+        this.state.keepScreenOn = null;
+        return;
+      }
+      this.state.keepScreenOn = await resources.keepScreenOn(this.state.active && this.state.foreground);
+      if (!this.ownsResources(resources)) return;
       // Do not create a replacement until the previous resources are released.
-      if (this.state.taskState === 'release_failed' && !await this.release()) return;
-      if (this.state.active && this.state.foreground && !this.owned && !this.blocked) {
+      if (this.state.taskState === 'release_failed' && !await this.release(resources)) return;
+      if (this.ownsResources(resources) && this.state.active && this.state.foreground && !this.owned && !this.blocked) {
         this.state.taskState = 'requesting';
         this.grantNotices.clear();
         try {
-          const id = await this.resources.start();
+          const id = await resources.start();
           this.state.taskId = id;
           this.owned = true;
           const notice = this.grantNotices.get(id);
           if (id >= 0 && notice?.cancelled) {
             this.blocked = true;
-            if (await this.release()) {
+            if (await this.release(resources)) {
               this.state.taskState = 'cancelled';
               this.state.detail = notice.detail;
               this.event(notice.detail);
@@ -149,9 +180,10 @@ export class SessionLifecycle {
           this.grantNotices.clear();
         }
       }
-      if (!this.state.active) await this.release();
+      if (!this.ownsResources(resources)) return;
+      if (!this.state.active) await this.release(resources);
       // Desired state may have changed while platform calls were pending.
-      this.state.keepScreenOn = await this.resources.keepScreenOn(this.state.active && this.state.foreground);
+      this.state.keepScreenOn = await resources.keepScreenOn(this.ownsResources(resources) && this.state.active && this.state.foreground);
     }).catch((e: Error) => {
       this.state.detail = e.message;
       this.event('会话资源操作失败：' + e.message);

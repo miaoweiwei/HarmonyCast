@@ -7,11 +7,18 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def host_dead_code_flags():
+    if sys.platform.startswith('linux'):
+        return ['-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections']
+    return ['-ffunction-sections', '-Wl,-dead_strip']
 
 
 def host_libcrypto(sdk):
