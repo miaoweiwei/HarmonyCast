@@ -2,8 +2,7 @@
 """通过 HDC 读取 HarmonyOS 设备界面并执行最小点击。
 
 仅使用公开的 uitest/hdc 命令，不注入、不绕过锁屏。
-运行前确认会向当前前台界面发送点击；脚本每次都先做一次新的 dump，
-只在观察到唯一 XComponent 且坐标为唯一匹配时点击。
+脚本每次点击前读取当前布局，通过匹配条件或 Toggle 序号选定控件。
 """
 import argparse
 import json
@@ -15,6 +14,7 @@ import tempfile
 from pathlib import Path
 
 DEFAULT_HDC = '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
+HDC_ERROR = re.compile(r'^\s*(?:\[fail(?:ed)?\]|fail(?:ed)?\b|error\b)', re.IGNORECASE | re.MULTILINE)
 
 
 def hdc_path(explicit=None):
@@ -29,20 +29,33 @@ def hdc_path(explicit=None):
 
 
 def run(cmd, timeout=30):
-    done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    return done
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def check_hdc(result, action):
+    message = (result.stdout + result.stderr).strip()
+    if result.returncode or HDC_ERROR.search(message):
+        raise SystemExit(action + ' failed: ' + (message or str(result.returncode)))
+
+
+def require_target(hdc, serial):
+    targets = run([hdc, 'list', 'targets'])
+    check_hdc(targets, 'hdc list targets')
+    if serial == '[Empty]' or serial not in (line.strip() for line in targets.stdout.splitlines()):
+        raise SystemExit('requested HDC target is not connected')
 
 
 def dump_layout(hdc, serial, tmp_dir):
     remote = '/data/local/tmp/hc-ui-' + str(abs(hash(tmp_dir))) + '.json'
-    out = run([hdc, '-t', serial, 'shell', 'uitest', 'dumpLayout', '-p', remote])
-    if 'Fail' in (out.stdout or '') or 'Error' in (out.stdout or ''):
-        raise SystemExit('dumpLayout failed: ' + (out.stdout + out.stderr).strip())
-    local = Path(tmp_dir) / 'layout.json'
-    got = run([hdc, '-t', serial, 'file', 'recv', remote, str(local)])
-    if got.returncode != 0 or not local.exists():
-        raise SystemExit('file recv failed: ' + (got.stdout + got.stderr).strip())
-    return json.loads(local.read_text(encoding='utf-8'))
+    try:
+        check_hdc(run([hdc, '-t', serial, 'shell', 'uitest', 'dumpLayout', '-p', remote]), 'dumpLayout')
+        local = Path(tmp_dir) / 'layout.json'
+        check_hdc(run([hdc, '-t', serial, 'file', 'recv', remote, str(local)]), 'file recv')
+        if not local.is_file():
+            raise SystemExit('file recv failed: missing layout.json')
+        return json.loads(local.read_text(encoding='utf-8'))
+    finally:
+        run([hdc, '-t', serial, 'shell', 'rm', '-f', remote])
 
 
 def nodes(tree):
@@ -68,8 +81,14 @@ def center(attrs):
             raise SystemExit('unrecognized UI bounds')
         left, top, right, bottom = map(int, match.groups())
     else:
-        left, top, right, bottom = (int(box[k]) for k in ('left', 'top', 'right', 'bottom'))
-    return (left + right) // 2, (top + bottom) // 2
+        try:
+            left, top, right, bottom = (int(box[k]) for k in ('left', 'top', 'right', 'bottom'))
+        except (TypeError, KeyError, ValueError) as error:
+            raise SystemExit('unrecognized UI bounds') from error
+    x, y = (left + right) // 2, (top + bottom) // 2
+    if right <= left or bottom <= top or x < 0 or y < 0:
+        raise SystemExit('UI bounds have no tappable center')
+    return x, y
 
 
 def main(argv=None):
@@ -82,8 +101,7 @@ def main(argv=None):
     parser.add_argument('--index', type=int, default=0, help='tap-toggle: 第几个 Toggle')
     args = parser.parse_args(argv)
     hdc = hdc_path(args.hdc)
-    if run([hdc, 'list', 'targets']).stdout.count('\n') == 0:
-        raise SystemExit('no HDC target connected')
+    require_target(hdc, args.serial)
     with tempfile.TemporaryDirectory(prefix='hc-ui-') as tmp:
         tree = dump_layout(hdc, args.serial, tmp)
     if args.action == 'dump':
@@ -94,7 +112,7 @@ def main(argv=None):
         return 0
     if args.action == 'tap-toggle':
         toggles = [a for a in nodes(tree) if a.get('type') == 'Toggle']
-        if len(toggles) <= args.index:
+        if not 0 <= args.index < len(toggles):
             raise SystemExit('toggle index out of range; dump first')
         x, y = center(toggles[args.index])
     else:
@@ -110,6 +128,7 @@ def main(argv=None):
             raise SystemExit('expected exactly one match, got ' + str(len(hits)))
         x, y = center(hits[0])
     out = run([hdc, '-t', args.serial, 'shell', 'uitest', 'uiInput', 'click', str(x), str(y)])
+    check_hdc(out, 'click')
     print('tap', x, y, (out.stdout or '').strip())
     return 0
 

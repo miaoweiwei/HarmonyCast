@@ -4,40 +4,65 @@ import argparse
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
-from prepare_deps import ROOT, host_libcrypto, native_sdk
+from prepare_deps import ROOT, host_dead_code_flags, host_libcrypto, native_sdk
 
 
-def run(command):
+def run(command, allow_skip=False):
     print('+ ' + ' '.join(map(str, command)), flush=True)
-    subprocess.run(list(map(str, command)), cwd=ROOT, check=True)
+    result = subprocess.run(list(map(str, command)), cwd=ROOT)
+    if allow_skip and result.returncode == 77:
+        return False
+    result.check_returncode()
+    return True
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sdk-root')
+    parser.add_argument('--require-all', action='store_true', help='fail if any host check is skipped')
     args = parser.parse_args()
     sdk = native_sdk(args.sdk_root)
+    skipped = []
     for tool in ['node', 'clang', 'clang++']:
         if not shutil.which(tool):
             raise SystemExit('Required host tool not found: ' + tool)
-    run(['node', '--experimental-strip-types', '--test', 'tools/test_lifecycle.ts', 'tools/test_receiver_runtime.ts',
-         'tools/test_display_modes.ts', 'tools/test_receiver_panel.ts'])
-    run(['python3', 'tools/device/test_hc_ui.py'])
+    run(['node', '--experimental-strip-types', '--test', *sorted((ROOT / 'tools').glob('test_*.ts'))])
+    run(['python3', '-m', 'unittest', 'discover', '-s', 'tools/device', '-p', 'test_*.py'])
     run(['python3', 'tools/verify_airplay_volume.py', '--selftest'])
     run(['python3', 'tools/test_airplay_events.py'])
     run(['python3', 'tools/test_pin_protocol.py', sdk])
+    if sys.platform.startswith('linux'):
+        run(['python3', 'tools/test_receiver_loopback.py'])
+    else:
+        skipped.append('Phone and Vision 5 receiver loopback (requires Linux)')
+    if not run(['python3', 'tools/test_tv_audio.py', '--sdk-root', sdk], allow_skip=True):
+        skipped.append('Vision 5 AAC playback (requires host codec libraries)')
     with tempfile.TemporaryDirectory(prefix='hc-host-checks-') as folder:
+        addon = Path(folder) / 'hc_callbacks_test.node'
+        run(['clang++', '-O2', '-std=c++17', '-shared', '-fPIC', '-fvisibility=hidden', '-pthread',
+             *host_dead_code_flags(), *(['-undefined', 'dynamic_lookup'] if sys.platform == 'darwin' else []),
+             '-idirafter', sdk/'sysroot/usr/include', '-Ientry/src/main/cpp', '-Ientry/src/main/cpp/uxplay-lib',
+             'tools/test_napi_callbacks.cpp', '-o', addon])
+        run(['node', '--expose-gc', 'tools/test_napi_callbacks.cjs', addon])
         if shutil.which('javac') and shutil.which('java'):
             run(['javac', '-encoding', 'UTF-8', '-d', folder,
                  'compat/vision5/TvLatestFrames.java', 'tools/TvLatestFramesTest.java',
-                 'compat/vision5/TvPairing.java', 'tools/TvPairingTest.java',
+                 'compat/vision5/TvPairing.java', 'compat/vision5/TvControlRequest.java', 'tools/TvPairingTest.java',
+                 'compat/vision5/TvDisplayModes.java', 'tools/TvDisplayModesTest.java',
+                 'compat/vision5/TvSettings.java', 'tools/TvSettingsTest.java',
+                 'compat/vision5/TvDiagnostics.java', 'compat/vision5/TvDiagnosticFiles.java',
+                 'tools/TvDiagnosticsTest.java',
                  'compat/vision5/TvStandby.java', 'tools/TvStandbyTest.java'])
             run(['java', '-ea', '-cp', folder, 'com.miaoweiwei.flowcast.TvLatestFramesTest'])
             run(['java', '-ea', '-cp', folder, 'com.miaoweiwei.flowcast.TvStandbyTest'])
             run(['java', '-ea', '-cp', folder, 'com.miaoweiwei.flowcast.TvPairingTest'])
+            run(['java', '-ea', '-cp', folder, 'com.miaoweiwei.flowcast.TvDisplayModesTest'])
+            run(['java', '-ea', '-cp', folder, 'com.miaoweiwei.flowcast.TvSettingsTest'])
+            run(['java', '-ea', '-cp', folder, 'com.miaoweiwei.flowcast.TvDiagnosticsTest', folder])
         else:
-            print('Skipping Vision 5 Java tests (requires a JDK).', flush=True)
+            skipped.append('Vision 5 Java checks (requires a JDK)')
         pixels = Path(folder) / 'tv_pixels'
         run(['clang', '-std=c11',
              'tools/test_tv_pixels.c', '-o', pixels])
@@ -45,21 +70,27 @@ def main():
         crypto = host_libcrypto(sdk)
         for name in ['mdns_names', 'mdns_recovery']:
             output = Path(folder) / name
-            run(['clang', '-std=gnu11', '-pthread', '-ffunction-sections',
+            run(['clang', '-std=gnu11', '-pthread', *host_dead_code_flags(),
                  '-Ientry/src/main/cpp', '-Ientry/src/main/cpp/uxplay-lib',
                  '-I'+str(ROOT/'.deps/openssl-aarch64/include'),
                  'tools/test_' + name + '.c', 'entry/src/main/cpp/uxplay-lib/utils.c',
                  str(crypto), '-Wl,-rpath,'+str(crypto.parent),
-                 '-lresolv', '-Wl,-dead_strip', '-o', output])
+                 '-lresolv', '-o', output])
             run([output])
-        for name in ['audio_mute', 'display_request', 'video_dimensions', 'pin_registry']:
+        for name in ['audio_mute', 'display_request', 'video_dimensions', 'video_lifecycle', 'pin_registry', 'tv_control']:
             output = Path(folder) / name
-            run(['clang++', '-std=c++17', '-pthread', '-idirafter', sdk/'sysroot/usr/include',
-                 '-I'+str(ROOT/'entry/src/main/cpp/uxplay-lib'),
+            run(['clang++', '-std=c++17', '-pthread', *host_dead_code_flags(), '-idirafter', sdk/'sysroot/usr/include',
+                 '-Ientry/src/main/cpp', '-I'+str(ROOT/'entry/src/main/cpp/uxplay-lib'),
                  '-I'+str(ROOT/'.deps/openssl-aarch64/include'),
-                 'tools/test_'+name+'.cpp', '-Wl,-dead_strip', '-o', output])
-            run([output, folder] if name == 'pin_registry' else [output])
-    print('All offline host checks passed.')
+                 'tools/test_'+name+'.cpp', '-o', output])
+            run([output, folder] if name in ('pin_registry', 'tv_control') else [output])
+    if skipped:
+        print('Skipped: ' + ', '.join(skipped), flush=True)
+        if args.require_all:
+            raise SystemExit('Full host verification requires the skipped checks.')
+        print('All executed offline host checks passed.')
+    else:
+        print('All offline host checks passed.')
 
 
 if __name__ == '__main__':

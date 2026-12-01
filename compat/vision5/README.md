@@ -2,7 +2,9 @@
 
 同一仓库生成两个鸿蒙 HAP。手机使用根目录的 Stage 工程和 ArkUI，Vision 5 使用 HarmonyOS API 8 的 Java FA。两者共用 `entry/src/main/cpp` 中的 AirPlay 接收、设备广播和在线显示协商。窗口、硬件解码、音频输出和遥控器焦点由对应系统的适配代码负责。
 
-两端都有自动、本机屏幕和按解码能力筛选的 720p、1080p、1440p、4K 目标，投屏声音、等比适配、铺满裁剪、面板隐藏、原生协商和重连应用。电视可用遥控器确认键唤回面板。新安装默认选择自动，向 Mac 提供设备可以接收的最高候选尺寸。选择本机屏幕时使用系统显示区域的尺寸。macOS 会根据握手描述生成桌面缩放档位。设置中区分本机屏幕、请求目标与解码输出。
+两端都有自动、流畅优先、本机屏幕和按解码能力筛选的 720p、1080p、1440p、4K 目标。电视默认自动选择最高候选尺寸。流畅优先会结合屏幕刷新率和解码能力，在 1080p 像素量以内优先选 60 fps；当前投屏需要更改帧率配置时，可以等到断开，也可手动重连。选择本机屏幕时使用系统显示区域的尺寸。设置中分别显示请求目标和实际解码输出。遥控器确认键可唤回面板，调整投屏声音、等比适配或铺满裁剪。
+
+电视启动接收后，可在空闲时确认清除已配对的发送设备。首次连接输码模式下，原先已配对的设备下次需要重新输码。
 
 电视使用鸿蒙 Java `Codec` 解码 H.264。原生接收器在连接本机 Java 服务时启用 `TCP_NODELAY`，让独立写入的包头和小视频帧及时到达解码端。初始化时优先请求低延迟解码，固件拒绝此配置时，会用同一帧和普通配置重新启动解码器。收起控制面板时，接收器将帧直接绘制到鸿蒙 `SurfaceProvider` 的原生图层。展开面板或固件没有可用图层时，使用 `PixelMap` 显示。支持 60 Hz 的显示器和硬件解码器可以在 1080p 以内协商最高 60 fps，较高分辨率保留 30 fps 上限。实际发送帧率由发送端决定。
 
@@ -14,6 +16,8 @@
 
 - `TV_SDK_ROOT` 包含 `openharmony/8/js`、`openharmony/8/toolchains` 和 `hmscore/3.0.0_8/toolchains`，用于编译和打包 FA。
 - `LEGACY_NATIVE_SDK` 指向华为 HarmonyOS Native SDK 3.0.0.5（API 7）中包含 `llvm` 和 `sysroot` 的目录，用于交叉编译适配电视运行环境的 arm64 原生库。
+
+Linux x86_64 也可使用这套工程。本次构建组合是 Node.js 18.20.1、JDK 21、华为 API 7 Native、华为 API 8 toolchains 3.1.1.4 和 OpenHarmony API 8 JS/toolchains 3.1.13.6。若下载的 JS SDK 缺少依赖，需按锁文件准备 `js/build-tools/ace-loader`（含 devDependencies）及其 `bin/ark/build` 子目录，再运行下方的离线构建。旧版 webpack 在 Node 18 上需要 `--openssl-legacy-provider`。[OpenHarmony 发布说明](https://github.com/openharmony/docs/blob/master/en/release-notes/OpenHarmony-v3.1.7-release.md)
 
 在仓库根目录执行以下命令。脚本从模板创建临时工程，用锁定的 Hvigor 2.4.2 构建，并逐字节核对 HAP 中的两份原生库与本次编译结果。默认产物是 `compat/vision5/build/FlowCast-Vision5-unsigned.hap`。
 

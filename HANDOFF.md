@@ -43,13 +43,13 @@ python3 tools/run_checks.py
 - mDNS 必须每个接口一个 socket 并各自 `IP_MULTICAST_IF`；还要回 legacy-unicast/QU 查询，否则部分发送端发现不了。
 - 后台任务主模式/子模式必须配对（`MODE_AV_PLAYBACK_AND_RECORD(12)` + `SUBMODE_AVSESSION_AUDIO_PLAYBACK(5)`），否则 `9800005`。
 - 高像素分辨率声明最高 30fps（`entry/src/main/cpp/display_profile.h`）；1080p 以内保留配置的最高 60fps。200 回执不等于实际尺寸，要看解码 PIC 与发送端模式。
-- 后台投屏会被系统 `FROZEN_AFTER_ENTER_BG` 冻结，这是当前设备能力边界，不要用假音频或受限 ACL 绕过。
+- 手机在 UIAbility 进入后台时主动结束接收，回到前台后按用户此前的接收状态恢复。分屏焦点变化不触发停止。旧版在 Mate 上曾记录系统冻结 `FROZEN_AFTER_ENTER_BG`。
 - 真机上的按键/位置每次都要重新 dump；界面语言或布局变化会让旧坐标失效。
 
 ## 6. 当前未完成
 
 - 事件通道 `POLLIN` 一律当关闭，未区分 EOF 与真实数据（问题与建议见[证据索引第 3 节](docs/EVIDENCE.md)）。
-- 智慧屏 5、iOS/iPadOS、HEVC 实流、IPv6/加密事件通道、手动锁屏持续接收、长期性能均未验证。
+- 智慧屏 5、iOS/iPadOS、HEVC 实流、IPv6/加密事件通道、锁屏后解锁重连、长期性能均未验证。
 - 上架前的依赖许可（UxPlay GPLv3 + FDK-AAC）与发行签名未解决。
 
 ## 7. 改动与提交习惯
