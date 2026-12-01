@@ -5,6 +5,7 @@
 
 #include "video_decoder.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <deque>
@@ -25,15 +26,26 @@ constexpr const char *kMimeH265 = "video/hevc";
 constexpr uint32_t kLogDomain = 0x0001;
 constexpr const char *kLogTag = "HarmonyCast";
 
+struct AccessUnit {
+    OH_AVCodecBufferFlags flags = AVCODEC_BUFFER_FLAGS_NONE;
+    int config_prefix_size = 0;
+
+    int deliverable_size(bool wait_for_sync, int size) const {
+        return wait_for_sync && flags != AVCODEC_BUFFER_FLAGS_SYNC_FRAME ? config_prefix_size : size;
+    }
+};
+
 struct PendingNal {
     int64_t pts = 0;
-    bool cfg = false;
+    AccessUnit unit;
     std::vector<unsigned char> data;
 };
 
 struct InBuf {
     uint32_t index = 0;
     OH_AVBuffer *buf = nullptr;
+    uint8_t *addr = nullptr;
+    int32_t capacity = 0;
 };
 
 struct DecoderState {
@@ -53,7 +65,7 @@ struct DecoderState {
     bool configured = false;
     bool started = false;
     bool paused = false;
-    bool want_idr = true;
+    bool want_idr = true; // guarded by qlock, cleared after the codec accepts a sync frame
     int64_t pts_base_us = -1;
     std::atomic<int64_t> decoded_frames{0};
     int64_t push_ok = 0;
@@ -120,33 +132,43 @@ void on_stream_changed(OH_AVCodec *codec, OH_AVFormat *format, void *user_data) 
 
 /* Assumes g_vd.qlock is held: pairs cached free input buffers with queued NALs. */
 void pump_input_locked() {
-    while (!g_vd.paused && !g_vd.free_in.empty() && !g_vd.pending.empty()) {
-        InBuf ib = g_vd.free_in.front();
-        g_vd.free_in.pop_front();
+    while (!g_vd.paused && !g_vd.pending.empty()) {
+        const PendingNal &front = g_vd.pending.front();
+        int len = front.unit.deliverable_size(g_vd.want_idr, static_cast<int>(front.data.size()));
+        if (len == 0) {
+            g_vd.pending.pop_front();
+            continue;
+        }
+        if (g_vd.free_in.empty()) return;
         PendingNal nal = std::move(g_vd.pending.front());
         g_vd.pending.pop_front();
-        int len = static_cast<int>(nal.data.size());
-        uint8_t *addr = OH_AVBuffer_GetAddr(ib.buf);
-        int32_t capacity = OH_AVBuffer_GetCapacity(ib.buf);
-        if (addr == nullptr || capacity < len) {
+        // The application owns each callback slot until it hands the index back.
+        // A picture that won't fit must leave smaller slots available for later pictures.
+        auto slot = std::find_if(g_vd.free_in.begin(), g_vd.free_in.end(),
+                                 [len](const InBuf &b) { return b.capacity >= len; });
+        if (slot == g_vd.free_in.end()) {
+            g_vd.want_idr = true;
             g_vd.push_err++;
             continue;
         }
-        std::memcpy(addr, nal.data.data(), static_cast<size_t>(len));
+        InBuf ib = *slot;
+        g_vd.free_in.erase(slot);
+        std::memcpy(ib.addr, nal.data.data(), static_cast<size_t>(len));
         OH_AVCodecBufferAttr attr;
         std::memset(&attr, 0, sizeof(attr));
-        attr.pts = nal.pts;
+        attr.pts = g_vd.pts_base_us < 0 ? 0 : std::max<int64_t>(0, nal.pts - g_vd.pts_base_us);
         attr.size = len;
         attr.offset = 0;
-        attr.flags = nal.cfg ? AVCODEC_BUFFER_FLAGS_CODEC_DATA : AVCODEC_BUFFER_FLAGS_NONE;
-        if (OH_AVBuffer_SetBufferAttr(ib.buf, &attr) != AV_ERR_OK) {
+        attr.flags = g_vd.want_idr && nal.unit.flags != AVCODEC_BUFFER_FLAGS_SYNC_FRAME
+                         ? AVCODEC_BUFFER_FLAGS_CODEC_DATA : nal.unit.flags;
+        if (OH_AVBuffer_SetBufferAttr(ib.buf, &attr) != AV_ERR_OK ||
+            OH_VideoDecoder_PushInputBuffer(g_vd.codec, ib.index) != AV_ERR_OK) {
+            g_vd.want_idr = true;
             g_vd.push_err++;
             continue;
         }
-        if (OH_VideoDecoder_PushInputBuffer(g_vd.codec, ib.index) != AV_ERR_OK) {
-            g_vd.push_err++;
-            continue;
-        }
+        if (nal.unit.flags == AVCODEC_BUFFER_FLAGS_SYNC_FRAME) g_vd.want_idr = false;
+        if (g_vd.pts_base_us < 0) g_vd.pts_base_us = nal.pts;
         g_vd.push_ok++;
     }
 }
@@ -159,10 +181,13 @@ void on_need_input_buffer(OH_AVCodec *codec, uint32_t index, OH_AVBuffer *buffer
     }
     std::lock_guard<std::mutex> qguard(g_vd.qlock);
     if (codec != g_vd.codec) return;
-    g_vd.free_in.push_back(InBuf{index, buffer});
-    if (g_vd.free_in.size() > 32) {
-        g_vd.free_in.pop_front();
+    uint8_t *addr = OH_AVBuffer_GetAddr(buffer);
+    int32_t capacity = OH_AVBuffer_GetCapacity(buffer);
+    if (addr == nullptr || capacity <= 0) {
+        g_vd.push_err++;
+        return;
     }
+    g_vd.free_in.push_back(InBuf{index, buffer, addr, capacity});
     pump_input_locked();
 }
 
@@ -185,6 +210,8 @@ void destroy_codec_locked() {
         g_vd.free_in.clear();
         g_vd.pending.clear();
         g_vd.paused = false;
+        g_vd.want_idr = true;
+        g_vd.pts_base_us = -1;
     }
     if (retiring != nullptr) {
         if (g_vd.started) {
@@ -195,8 +222,6 @@ void destroy_codec_locked() {
     g_vd.picture_size.store(0, std::memory_order_relaxed);
     g_vd.configured = false;
     g_vd.started = false;
-    g_vd.want_idr = true;
-    g_vd.pts_base_us = -1;
 }
 
 int create_codec_locked() {
@@ -276,82 +301,29 @@ int nal_off(const unsigned char *data, int len) {
     return 0;
 }
 
-bool is_keyframe(const unsigned char *data, int len, int is_h265) {
-    if (data == nullptr || len <= 0) {
-        return false;
-    }
-    int o = nal_off(data, len);
-    if (o >= len) {
-        return false;
-    }
-    if (!is_h265) {
-        int t = data[o] & 0x1f;
-        return t == 5 || t == 7;
-    }
-    int t = (data[o] >> 1) & 0x3f;
-    return (t >= 16 && t <= 21) || t == 32 || t == 33;
-}
-
-int fail_log_slot() {
-    static int n = 0;
-    return n++;
-}
-
-int push_nal_locked(const unsigned char *data, int len, int64_t pts_us) {
-    uint32_t index = 0;
-    OH_AVErrCode rc = OH_VideoDecoder_QueryInputBuffer(g_vd.codec, &index, 0);
-    if (rc == AV_ERR_TRY_AGAIN_LATER) {
-        return -2;
-    }
-    if (rc != AV_ERR_OK) {
-        if (fail_log_slot() < 6) {
-            OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag, "vdec query rc=%{public}d", (int) rc);
+// Mirroring can prepend parameter sets, AUD and SEI to the slices of a picture.
+// The first slice determines whether the entire access unit is a sync frame.
+AccessUnit classify_access_unit(const unsigned char *data, int len, bool hevc) {
+    bool has_config = false;
+    int start = 0;
+    while (start < len) {
+        int header = start + nal_off(data + start, len - start);
+        if (header == len) break;
+        int type = hevc ? ((data[header] >> 1) & 0x3f) : (data[header] & 0x1f);
+        bool picture = hevc ? type <= 31 : type >= 1 && type <= 5;
+        if (picture) {
+            bool sync = hevc ? type >= 16 && type <= 21 : type == 5;
+            return {sync ? AVCODEC_BUFFER_FLAGS_SYNC_FRAME : AVCODEC_BUFFER_FLAGS_NONE,
+                    has_config ? start : 0};
         }
-        return -1;
-    }
-    OH_AVBuffer *buffer = OH_VideoDecoder_GetInputBuffer(g_vd.codec, index);
-    if (buffer == nullptr) {
-        if (fail_log_slot() < 6) {
-            OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag, "vdec null input buffer");
+        if (hevc ? type >= 32 && type <= 34 : type == 7 || type == 8) {
+            has_config = true;
         }
-        return -1;
+        start = header + 1;
+        while (start < len && nal_off(data + start, len - start) == 0) ++start;
     }
-    uint8_t *addr = OH_AVBuffer_GetAddr(buffer);
-    int32_t capacity = OH_AVBuffer_GetCapacity(buffer);
-    if (addr == nullptr || capacity < len) {
-        if (fail_log_slot() < 6) {
-            OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag,
-                         "vdec cap=%{public}d len=%{public}d addr=%{public}d",
-                         capacity, len, addr == nullptr ? 0 : 1);
-        }
-        return -1;
-    }
-    std::memcpy(addr, data, static_cast<size_t>(len));
-    OH_AVCodecBufferAttr attr;
-    std::memset(&attr, 0, sizeof(attr));
-    attr.pts = pts_us;
-    attr.size = len;
-    attr.offset = 0;
-    int no = nal_off(data, len);
-    int hdr = (no < len) ? data[no] : 0;
-    int nt = g_vd.is_h265 ? ((hdr >> 1) & 0x3f) : (hdr & 0x1f);
-    bool codec_cfg = g_vd.is_h265 ? (nt == 32 || nt == 33 || nt == 34) : (nt == 7 || nt == 8);
-    attr.flags = codec_cfg ? AVCODEC_BUFFER_FLAGS_CODEC_DATA : AVCODEC_BUFFER_FLAGS_NONE;
-    rc = OH_AVBuffer_SetBufferAttr(buffer, &attr);
-    if (rc != AV_ERR_OK) {
-        if (fail_log_slot() < 6) {
-            OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag, "vdec setattr rc=%{public}d", (int) rc);
-        }
-        return -1;
-    }
-    rc = OH_VideoDecoder_PushInputBuffer(g_vd.codec, index);
-    if (rc != AV_ERR_OK) {
-        if (fail_log_slot() < 6) {
-            OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag, "vdec push rc=%{public}d", (int) rc);
-        }
-        return -1;
-    }
-    return 0;
+    return {has_config ? AVCODEC_BUFFER_FLAGS_CODEC_DATA : AVCODEC_BUFFER_FLAGS_NONE,
+            has_config ? len : 0};
 }
 
 }  // namespace
@@ -439,38 +411,28 @@ extern "C" int video_decoder_submit(const unsigned char *data, int len, int is_h
     if (g_vd.paused) {
         return 0;
     }
-    if (g_vd.want_idr) {
-        if (!is_keyframe(data, len, g_vd.is_h265)) {
-            return 0;
-        }
-        g_vd.want_idr = false;
-    }
-    if (g_vd.pts_base_us < 0) {
-        g_vd.pts_base_us = pts_us;
-    }
-    int64_t relative = pts_us - g_vd.pts_base_us;
-    if (relative < 0) {
-        relative = 0;
-    }
-    if (g_vd.submit_in == 0) {
-        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
-                     "vdec first nal len=%{public}d b0=%{public}d b1=%{public}d b4=%{public}d",
-                     len, (int) data[0], len > 1 ? (int) data[1] : -1,
-                     len > 4 ? (int) data[4] : -1);
-    }
-    int no2 = nal_off(data, len);
-    int hdr2 = (no2 < len) ? data[no2] : 0;
-    int nt2 = g_vd.is_h265 ? ((hdr2 >> 1) & 0x3f) : (hdr2 & 0x1f);
-    bool cfg = g_vd.is_h265 ? (nt2 == 32 || nt2 == 33 || nt2 == 34) : (nt2 == 7 || nt2 == 8);
+    AccessUnit unit = classify_access_unit(data, len, g_vd.is_h265);
     {
         std::lock_guard<std::mutex> qguard(g_vd.qlock);
+        if (g_vd.pending.empty()) {
+            // With no earlier queued keyframe, avoid copying pictures that cannot be rendered.
+            len = unit.deliverable_size(g_vd.want_idr, len);
+            if (len == 0) return 0;
+        }
+        if (g_vd.submit_in == 0) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                         "vdec first nal len=%{public}d b0=%{public}d b1=%{public}d b4=%{public}d",
+                         len, (int) data[0], len > 1 ? (int) data[1] : -1,
+                         len > 4 ? (int) data[4] : -1);
+        }
         PendingNal nal;
-        nal.pts = relative;
-        nal.cfg = cfg;
+        nal.pts = pts_us;
+        nal.unit = unit;
         nal.data.assign(data, data + len);
         g_vd.pending.push_back(std::move(nal));
         if (g_vd.pending.size() > 240) {
             g_vd.pending.pop_front();
+            g_vd.want_idr = true;
             g_vd.push_again++;
         }
         g_vd.submit_in++;
@@ -491,10 +453,8 @@ extern "C" void video_decoder_flush(void) {
     /* Do NOT call OH_VideoDecoder_Flush: in asynchronous mode the codec does not
      * re-deliver input buffers afterwards, so every cached slot would be lost and
      * the picture freezes for good. Dropping the queued NALs is enough. */
-    {
-        std::lock_guard<std::mutex> qguard(g_vd.qlock);
-        g_vd.pending.clear();
-    }
+    std::lock_guard<std::mutex> qguard(g_vd.qlock);
+    g_vd.pending.clear();
     g_vd.want_idr = true;
     g_vd.pts_base_us = -1;
 }
@@ -509,8 +469,8 @@ extern "C" void video_decoder_resume(void) {
     std::lock_guard<std::mutex> guard(g_vd.lock);
     std::lock_guard<std::mutex> qguard(g_vd.qlock);
     g_vd.paused = false;
+    g_vd.pending.clear(); // pre-pause pictures cannot establish the resumed reference chain
     g_vd.want_idr = true;
-    pump_input_locked();
 }
 
 extern "C" void video_decoder_destroy(void) {

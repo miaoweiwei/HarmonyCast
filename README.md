@@ -71,6 +71,8 @@ python3 tools/run_checks.py
 
 Linux 上执行 `python3 tools/run_checks.py --require-all` 可检查是否有项目跳过。此模式包含电视接收器的回环连接、手机 N-API 回调及音频编解码回归。回环测试需要主机 OpenSSL 开发头文件和支持 `--wrap` 的链接器。音频测试可使用主机的 FDK-AAC、FFmpeg 开发库，也可将 `FLOWCAST_TV_AUDIO_DEPS` 指向已按电视构建流程准备的源码缓存目录。
 
+要单独验证手机的视频输入路径，可运行 `python3 tools/test_video_replay.py`。主机需安装带 libx264、libx265 的 FFmpeg 及 ffprobe。测试生成 H.264 和 HEVC 码流，经接收器送入解码缓冲区，再用 FFmpeg 解码并逐帧比较。
+
 `verify_airplay_volume.py` 非 selftest 模式会创建新 RAOP 连接并可能抢占发送端；只在所有发送端断开后明确使用 `--allow-session-takeover`。
 
 ## 本地资料
