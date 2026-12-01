@@ -1,3 +1,4 @@
+#include "../music_metadata.h"
 /**
  *  Copyright (C) 2018  Juho Vähä-Herttua
  *
@@ -296,14 +297,14 @@ raop_handler_pairpinstart(raop_conn_t *conn, http_request_t *request, http_respo
     uint64_t now = pin_monotonic_seconds();
     if (raop->pin_deadline > now) {
         if (!pin_peer_matches(conn) || raop->pin_owner)
-            http_response_init(response, "RTSP/1.0", 409, "Pairing in progress");
+            http_response_init(response, http_request_get_protocol(request), 409, "Pairing in progress");
         return;
     }
     if (raop->pin_deadline) clear_pending_pin(raop);
     int pin = raop->pin > 9999 ? raop->pin % 10000 : random_pin();
     if (pin < 0 || now == UINT64_MAX || conn->remotelen <= 0 ||
         conn->remotelen > (int)sizeof(raop->pin_peer) || !raop->callbacks.display_pin) {
-        http_response_init(response, "RTSP/1.0", 503, "Pairing unavailable");
+        http_response_init(response, http_request_get_protocol(request), 503, "Pairing unavailable");
         return;
     }
     // Apple may close this TCP connection before submitting the PIN on a new one.
@@ -491,7 +492,7 @@ raop_handler_pairsetup_pin(raop_conn_t *conn,
  authentication_failed:;
     if (raop->pin_owner == conn) clear_pending_pin(raop);
     http_response_set_disconnect(response, 1);
-    http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
+    http_response_init(response, http_request_get_protocol(request), 470, "Client Authentication Failure");
 }
 
 static void
@@ -537,7 +538,7 @@ raop_handler_pairverify(raop_conn_t *conn,
     if (!data || datalen < 4) goto authentication_failed;
     switch (data[0]) {
     case 1:
-        conn->pin_key_checked = false;
+        conn->pin_verified = conn->pin_key_checked = false;
         if (datalen != 4 + X25519_KEY_SIZE + ED25519_KEY_SIZE) goto authentication_failed;
         if (raop->pin_mode == ACCESS_PAIRED) {
             char *encoded = NULL;
@@ -546,6 +547,7 @@ raop_handler_pairverify(raop_conn_t *conn,
                            raop->callbacks.check_register(raop->callbacks.cls, encoded);
             free(encoded);
             if (!trusted) goto authentication_failed;
+            memcpy(conn->verified_peer_key, data + 4 + X25519_KEY_SIZE, ED25519_KEY_SIZE);
             conn->pin_key_checked = true;
             if (pairing_session_check_handshake_status(conn->session))
                 pairing_session_set_setup_status(conn->session);
@@ -576,7 +578,7 @@ raop_handler_pairverify(raop_conn_t *conn,
     return;
  authentication_failed:;
     conn->pin_key_checked = conn->pin_verified = false;
-    http_response_init(response, "RTSP/1.0", 470, "Client Authentication Failure");
+    http_response_init(response, http_request_get_protocol(request), 470, "Client Authentication Failure");
     http_response_set_disconnect(response, 1);
 }
 
@@ -639,7 +641,7 @@ authorize_session_code(raop_conn_t *conn, http_request_t *request, http_response
     uint64_t now = pin_monotonic_seconds();
     bool current = raop->pin_deadline > now;
     if (current && !pin_peer_matches(conn) && raop->pin_owner) {
-        http_response_init(response, "RTSP/1.0", 409, "Pairing in progress");
+        http_response_init(response, http_request_get_protocol(request), 409, "Pairing in progress");
         return false;
     }
     const char *auth = http_request_get_header(request, "Authorization");
@@ -664,7 +666,7 @@ authorize_session_code(raop_conn_t *conn, http_request_t *request, http_response
         if (code < 0 || now == UINT64_MAX || !raop->callbacks.display_pin ||
             conn->remotelen <= 0 || conn->remotelen > (int)sizeof(raop->pin_peer) ||
             get_random_bytes(nonce, sizeof(nonce)) != 1) {
-            http_response_init(response, "RTSP/1.0", 503, "Pairing unavailable");
+            http_response_init(response, http_request_get_protocol(request), 503, "Pairing unavailable");
             return false;
         }
         for (size_t i = 0; i < sizeof(nonce); ++i)
@@ -681,7 +683,7 @@ authorize_session_code(raop_conn_t *conn, http_request_t *request, http_response
     raop->pin_owner = conn;
     char challenge[80];
     snprintf(challenge, sizeof(challenge), "Digest realm=\"raop\", nonce=\"%s\"", raop->nonce);
-    http_response_init(response, "RTSP/1.0", 401, "Unauthorized");
+    http_response_init(response, http_request_get_protocol(request), 401, "Unauthorized");
     http_response_add_header(response, "WWW-Authenticate", challenge);
     return false;
 }
@@ -979,7 +981,7 @@ raop_handler_setup(raop_conn_t *conn,
                 unsigned short cport = raop->control_lport, dport = raop->data_lport; 
                 unsigned short remote_cport = 0;
                 unsigned char ct = 0;
-                unsigned int sr = AUDIO_SAMPLE_RATE; /* all AirPlay audio formats supported so far have sample rate 44.1kHz */
+                unsigned int sr;
 
                 uint64_t uint_val = 0;
                 plist_t req_stream_control_port_node = plist_dict_get_item(req_stream_node, "controlPort");
@@ -990,42 +992,24 @@ raop_handler_setup(raop_conn_t *conn,
                 plist_get_uint_val(req_stream_ct_node, &uint_val);
                 ct = (unsigned char) uint_val;
 
-                if (raop->callbacks.audio_get_format) {
-                    /* get additional audio format parameters  */
-                    uint64_t audioFormat = 0;
-                    unsigned short spf = 0;
-                    bool isMedia = false;
-                    bool usingScreen = false;
-                    uint8_t bool_val = 0;
-
-                    plist_t req_stream_spf_node = plist_dict_get_item(req_stream_node, "spf");
-                    plist_get_uint_val(req_stream_spf_node, &uint_val);
-                    spf = (unsigned short) uint_val;
-
-                    plist_t req_stream_audio_format_node = plist_dict_get_item(req_stream_node, "audioFormat");
-                    plist_get_uint_val(req_stream_audio_format_node, &audioFormat);
-
-                    plist_t req_stream_is_media_node = plist_dict_get_item(req_stream_node, "isMedia");
-                    if (req_stream_is_media_node) {
-                        plist_get_bool_val(req_stream_is_media_node, &bool_val);
-                        isMedia = (bool) bool_val;
-                    } else {
-                        isMedia = false;
-                    }
-
-                    plist_t req_stream_using_screen_node = plist_dict_get_item(req_stream_node, "usingScreen");
-                    if (req_stream_using_screen_node) {
-                        plist_get_bool_val(req_stream_using_screen_node, &bool_val);
-                        usingScreen = (bool) bool_val;
-                    } else {
-                        usingScreen = false;
-                    }
-
-                    raop->callbacks.audio_get_format(raop->callbacks.cls, &ct, &spf, &usingScreen, &isMedia, &audioFormat);
-                }
+                uint64_t audio_format = 0, frames_per_packet = 0, rate = 0, channels = 0;
+                uint8_t using_screen = 0;
+                plist_get_uint_val(plist_dict_get_item(req_stream_node, "audioFormat"), &audio_format);
+                plist_get_uint_val(plist_dict_get_item(req_stream_node, "spf"), &frames_per_packet);
+                plist_get_uint_val(plist_dict_get_item(req_stream_node, "sr"), &rate);
+                plist_get_uint_val(plist_dict_get_item(req_stream_node, "channels"), &channels);
+                plist_get_bool_val(plist_dict_get_item(req_stream_node, "usingScreen"), &using_screen);
+                music_audio_format format = music_format(audio_format);
+                if (rate >= 8000 && rate <= 48000) format.rate = (unsigned int) rate;
+                if (channels == 1 || channels == 2) format.channels = (unsigned int) channels;
+                unsigned short spf = frames_per_packet <= UINT16_MAX ? (unsigned short) frames_per_packet : 0;
+                sr = format.rate;
 
                 if (conn->raop_rtp) {
                     raop_rtp_start_audio(conn->raop_rtp, &remote_cport, &cport, &dport, &ct, &sr);
+                    if (raop_rtp_is_running(conn->raop_rtp) && raop->callbacks.audio_get_format)
+                        raop->callbacks.audio_get_format(raop->callbacks.cls, &ct, &spf,
+                                                         using_screen != 0, sr, format.channels);
                     logger_log(raop->logger, LOGGER_DEBUG, "RAOP initialized success");
                 } else {
                     logger_log(raop->logger, LOGGER_ERR, "RAOP not initialized at SETUP, playing will fail!");
@@ -1149,15 +1133,16 @@ raop_handler_set_parameter(raop_conn_t *conn,
             } else if (conn->raop_rtp) {
                 if ((datalen >= 10) && !strncmp(datastr, "progress: ", 10)) {
                     uint32_t start = 0, curr = 0, end = 0;
-                    sscanf(datastr+10, "%"PRIu32"/%"PRIu32"/%"PRIu32, &start, &curr, &end);
-                    raop_rtp_set_progress(conn->raop_rtp, start, curr, end);
+                    if (sscanf(datastr+10, "%"PRIu32"/%"PRIu32"/%"PRIu32, &start, &curr, &end) == 3)
+                        raop_rtp_set_progress(conn->raop_rtp, start, curr, end);
                 }
             } else {
                 logger_log(raop->logger, LOGGER_WARNING, "RAOP not initialized at SET_PARAMETER");
             }
             free(datastr);
         }
-    } else if (!strcmp(content_type, "image/jpeg") || !strcmp(content_type, "image/png")) {
+    } else if (!strcmp(content_type, "image/jpeg") || !strcmp(content_type, "image/png") ||
+               (!strcmp(content_type, "image/none") && datalen == 0)) {
         logger_log(raop->logger, LOGGER_DEBUG, "Got image data of %d bytes", datalen);
         if (conn->raop_rtp) {
             raop_rtp_set_coverart(conn->raop_rtp, data, datalen);
@@ -1283,12 +1268,9 @@ raop_handler_teardown(raop_conn_t *conn,
         if (conn->raop_rtp) {
             /* Stop our audio RTP session */
             raop_rtp_stop(conn->raop_rtp);
-            /* stop any  coverart rendering */
-            if (raop->callbacks.audio_stop_coverart_rendering) {
-                raop->callbacks.audio_stop_coverart_rendering(raop->callbacks.cls);
-            }
         }
-    } else if (teardown_110) {
+    }
+    if (teardown_110) {
         if (raop->hls_pending) {
             raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_RTP_TO_HLS_TEARDOWN);
         } else {
@@ -1298,7 +1280,8 @@ raop_handler_teardown(raop_conn_t *conn,
         /* Stop our video RTP session */
             raop_rtp_mirror_stop(conn->raop_rtp_mirror);
         }
-    } else {
+    }
+    if (!teardown_96 && !teardown_110) {
         /* A full TEARDOWN ends the grant even if the sender keeps TCP open. */
         if (raop->pin_mode == ACCESS_SESSION_CODE) {
             conn->authenticated = false;

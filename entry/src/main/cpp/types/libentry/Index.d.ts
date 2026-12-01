@@ -102,3 +102,29 @@ export const getHttpPort: () => number;
 export const setSurface: (surfaceId: string | number) => boolean;
 /** Replace the current handlers. Pass an empty object to unsubscribe. */
 export const setCallbacks: (callbacks: CastCallbacks) => boolean;
+
+export interface DirectVideoCommand {
+  id: number;
+  url: string;
+  startFraction: number;
+  rate: number;
+  seekSeconds: number;
+  seekRevision: number;
+}
+
+export interface MediaSnapshot {
+  revision: number;
+  kind: string;
+  imageId: number;
+  imageData?: ArrayBuffer;
+  title: string;
+  artist: string;
+  album: string;
+  positionMs: number;
+  durationMs: number;
+  video?: DirectVideoCommand;
+}
+
+export const getMediaSnapshot: (knownRevision: number, knownImageId: number) => MediaSnapshot | undefined;
+export const reportMediaVideo: (id: number, position: number, duration: number, rate: number, ready: boolean) => void;
+export const finishMediaVideo: (id: number) => void;

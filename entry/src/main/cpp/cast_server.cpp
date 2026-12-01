@@ -31,6 +31,10 @@ extern "C" {
 #include "audio_renderer.h"
 #include "cast_server.h"
 #include "host_ohos.h"
+#include "media_snapshot.h"
+#include "music_metadata.h"
+#include "direct_media.h"
+#include "slideshow.h"
 
 
 struct CastState {
@@ -41,6 +45,7 @@ struct CastState {
     int transport_connections = 0;
     int video_frames = 0;
     int audio_frames = 0;
+    int music_sample_rate = 0;
     uint64_t remote_clock_offset = 0;
     int width = 0;
     int height = 0;
@@ -142,11 +147,14 @@ int cb_video_set_codec_and_size(void *cls, video_codec_t codec, unsigned short w
     info.height = (int) height;
     {
         std::lock_guard<std::mutex> guard(g_state.lock);
+        g_state.music_sample_rate = 0;
         g_state.width = (int) width;
         g_state.height = (int) height;
         g_state.codec = (codec == VIDEO_CODEC_H265) ? 2 : 1;
         g_state.video_frames = 0;
     }
+    direct_media_reset();
+    media_clear_music();
     cast_notify_video_info(&info);
     cast_notify_mirror_running(1);
     return 0;
@@ -218,21 +226,21 @@ void cb_audio_flush(void *cls) {
     cast_notify_audio_flush();
 }
 
-void cb_audio_get_format(void *cls, unsigned char *ct, unsigned short *spf, bool *using_screen,
-                         bool *is_media, uint64_t *audio_format) {
+void cb_audio_get_format(void *cls, unsigned char *ct, unsigned short *spf, bool using_screen,
+                         unsigned int sample_rate, unsigned int channels) {
     (void) cls;
     cast_audio_format_t fmt;
     fmt.ct = ct ? (int) *ct : 0;
     fmt.spf = spf ? (int) *spf : 0;
-    fmt.sample_rate = 44100;
-    fmt.channels = 2;
-    if (audio_format && (*audio_format & 0xff000000ULL) == 0x02000000ULL) {
-        fmt.sample_rate = 48000;
+    fmt.sample_rate = static_cast<int>(sample_rate);
+    fmt.channels = static_cast<int>(channels);
+    if (!using_screen) direct_media_reset();
+    {
+        std::lock_guard<std::mutex> guard(g_state.lock);
+        g_state.music_sample_rate = using_screen ? 0 : fmt.sample_rate;
+        if (!using_screen) media_set_audio_active(true);
     }
-    if (using_screen) {
-        cast_notify_log(LOGGER_INFO, *using_screen ? "client audio: screen mirroring" : "client audio: media stream");
-    }
-    (void) is_media;
+    cast_notify_log(LOGGER_INFO, using_screen ? "client audio: screen mirroring" : "client audio: media stream");
     cast_notify_audio_format(&fmt);
 }
 
@@ -248,25 +256,41 @@ double cb_audio_set_client_volume(void *cls) {
 
 void cb_audio_set_metadata(void *cls, const void *buffer, int buflen) {
     (void) cls;
-    (void) buffer;
-    (void) buflen;
+    music::Tags tags;
+    if (buflen <= 0 || !music::parse(buffer, static_cast<size_t>(buflen), tags)) return;
+    std::lock_guard<std::mutex> guard(g_state.lock);
+    if (g_state.music_sample_rate)
+        media_set_music_text(std::move(tags.title), std::move(tags.artist), std::move(tags.album),
+                            tags.track_id, tags.text_fields);
 }
 
 void cb_audio_set_coverart(void *cls, const void *buffer, int buflen) {
     (void) cls;
-    (void) buffer;
-    (void) buflen;
+    if (buflen < 0 || buflen > FLOWCAST_COVER_LIMIT) return;
+    auto image = buflen ? media_image(buffer, static_cast<size_t>(buflen)) : nullptr;
+    if (buflen && !image) return;
+    std::lock_guard<std::mutex> guard(g_state.lock);
+    if (g_state.music_sample_rate) media_set_cover(std::move(image));
 }
 
 void cb_audio_stop_coverart_rendering(void *cls) {
     (void) cls;
+    std::lock_guard<std::mutex> guard(g_state.lock);
+    g_state.music_sample_rate = 0;
+    media_clear_music();
 }
 
 void cb_audio_set_progress(void *cls, uint32_t *start, uint32_t *curr, uint32_t *end) {
     (void) cls;
-    (void) start;
-    (void) curr;
-    (void) end;
+    if (!start || !curr || !end) return;
+    std::lock_guard<std::mutex> guard(g_state.lock);
+    const int rate = g_state.music_sample_rate;
+    const uint32_t duration = *end - *start;
+    if (!rate || duration > INT32_MAX) return;
+    // RTP sample counters wrap. A position just before the start means pre-roll.
+    const uint32_t delta = *curr - *start;
+    const uint32_t position = delta > INT32_MAX ? 0 : std::min(delta, duration);
+    media_set_progress(int64_t(position) * 1000 / rate, int64_t(duration) * 1000 / rate);
 }
 
 void cb_audio_remote_control_id(void *cls, const char *dacp_id, const char *active_remote_header) {
@@ -401,6 +425,10 @@ float cb_on_video_playlist_remove(void *cls) {
 
 void install_callbacks(raop_callbacks_t *cbs) {
     memset(cbs, 0, sizeof(*cbs));
+    cbs->direct_media = direct_media_request;
+    cbs->direct_poll = direct_media_poll_reverse;
+    cbs->direct_reply = direct_media_reverse_reply;
+    cbs->direct_disconnected = direct_media_disconnected;
     cbs->audio_process = cb_audio_process;
     cbs->video_process = cb_video_process;
     cbs->video_pause = cb_video_pause;
@@ -442,7 +470,7 @@ void install_callbacks(raop_callbacks_t *cbs) {
 
 // Caller holds g_state.lock. A sender can change sockets while the user enters the PIN.
 static bool pairing_or_transport_busy() {
-    return g_state.transport_connections != 0 ||
+    return g_state.transport_connections != 0 || media_presenting() || slideshow_active() ||
            (!g_state.pin.empty() && pin_monotonic_seconds() < g_state.pin_deadline);
 }
 
@@ -601,12 +629,12 @@ extern "C" int cast_start(const cast_config_t *config) {
     raop_set_dnssd(raop, dnssd);
 
     /* same feature bits UxPlay sets in uxplay.cpp:start_dnssd() */
-    dnssd_set_airplay_features(dnssd, 0, 0);   /* no HLS video */
+    dnssd_set_airplay_features(dnssd, 0, 1);   /* classic sender-hosted HTTP(S) video */
     dnssd_set_airplay_features(dnssd, 1, 1);   /* photo */
-    dnssd_set_airplay_features(dnssd, 2, 1);   /* FairPlay DRM video */
+    dnssd_set_airplay_features(dnssd, 2, 0);   /* no protected movie playback */
     dnssd_set_airplay_features(dnssd, 3, 0);   /* no video volume control */
     dnssd_set_airplay_features(dnssd, 4, 0);   /* no HLS */
-    dnssd_set_airplay_features(dnssd, 5, 1);   /* slideshow */
+    dnssd_set_airplay_features(dnssd, 5, 1);   /* Classic timed slides with reverse-channel image fetch */
     dnssd_set_airplay_features(dnssd, 7, 1);   /* screen mirroring */
     dnssd_set_airplay_features(dnssd, 8, 0);   /* no screen rotation */
     dnssd_set_airplay_features(dnssd, 9, 1);   /* audio */
@@ -693,6 +721,8 @@ static int stop_receiver(bool only_if_idle) {
        settings-driven stop/start keeps a renderer that the system may have
        interrupted, which plays nothing while video keeps working. */
     audio_renderer_destroy();
+    direct_media_reset();
+    media_clear();
     cast_notify_mirror_running(0);
     return 1;
 }

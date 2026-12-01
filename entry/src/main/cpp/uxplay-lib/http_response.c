@@ -23,6 +23,8 @@
 struct http_response_s {
     int complete;
     int disconnect;
+    int empty_needs_length;
+    int length_present;
 
     char *data;
     int buffer_size;
@@ -77,6 +79,10 @@ http_response_init(http_response_t *response, const char *protocol, int code, co
 
     assert(code >= 100 && code < 1000);
 
+    // Persistent HTTP responses need a message boundary even for an empty body.
+    response->empty_needs_length = !strcmp(protocol, "HTTP/1.1") && code >= 200 && code != 204 && code != 304;
+    response->length_present = 0;
+
     /* Convert code into string */
     memset(codestr, 0, sizeof(codestr));
     snprintf(codestr, sizeof(codestr), "%u", code);
@@ -121,6 +127,8 @@ http_response_add_header(http_response_t *response, const char *name, const char
     assert(name);
     assert(value);
 
+    if (!strcmp(name, "Content-Type")) response->empty_needs_length = 1;
+    if (!strcmp(name, "Content-Length")) response->length_present = 1;
     http_response_add_data(response, name, strlen(name));
     http_response_add_data(response, ": ", 2);
     http_response_add_data(response, value, strlen(value));
@@ -149,20 +157,8 @@ http_response_finish(http_response_t *response, const char *data, int datalen)
         /* Add data to the end of response */
         http_response_add_data(response, data, datalen);
     } else {
-        /* check for "Content-Type" header, with datalen = 0 */
-        const char *item = "Content-Type";
-        int item_len = strlen(item);
-        const char *part = response->data;
-        int end = response->data_length - item_len;
-        for (int i = 0; i < end; i++) {
-            if (memcmp (part, item, item_len) ==  0) {
-                const char *hdrname = "Content-Length: 0";
-                http_response_add_data(response, hdrname, strlen(hdrname));
-                http_response_add_data(response, "\r\n", 2);
-                break;
-            }
-            part++;
-        }
+        if (response->empty_needs_length && !response->length_present)
+            http_response_add_header(response, "Content-Length", "0");
         /* Add extra end of line after headers */
         http_response_add_data(response, "\r\n", 2);
     }

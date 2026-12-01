@@ -148,6 +148,8 @@ public final class MainAbility extends Ability {
     private Button startButton;
     private Button stopButton;
     private PixelMap displayed;
+    private TvMediaView media;
+    private volatile TvMediaState receivedMedia = new TvMediaState();
     private boolean showingVideo;
     private volatile boolean starting;
     private volatile boolean closing;
@@ -235,7 +237,7 @@ public final class MainAbility extends Ability {
     }
 
     private void syncScreenOn() {
-        boolean wanted = originalKeep || (foreground && connections > 0 && !closing && !destroyed);
+        boolean wanted = originalKeep || (foreground && (connections > 0 || (media != null && media.active())) && !closing && !destroyed);
         try {
             Window window = getWindow();
             applyLayoutFlag(window, LayoutConfig.MARK_SCREEN_ON_ALWAYS, wanted);
@@ -279,6 +281,9 @@ public final class MainAbility extends Ability {
             videoLayer = null;
         }
 
+        media = new TvMediaView(this, root, screenWidth, screenHeight, this::sendCommand,
+            id -> sendCommand(ByteBuffer.allocate(12).putInt(9).putLong(id).array()));
+        media.setMuted(!audioEnabled);
         panel = column();
         panel.setPadding(px(28), px(20), px(28), px(16));
         panel.setBackground(shape(0xb3000000, 0));
@@ -428,12 +433,13 @@ public final class MainAbility extends Ability {
     }
 
     private void setPanelVisible(boolean visible) {
-        visible = TvStandby.panelVisible(visible, showingVideo);
-        if (videoLayer != null) videoLayer.setShown(!visible && showingVideo);
+        boolean mediaVisible = media.active();
+        visible = TvStandby.panelVisible(visible, showingVideo || mediaVisible);
+        if (videoLayer != null) videoLayer.setShown(!visible && showingVideo && !mediaVisible);
         panel.setVisibility(visible ? Component.VISIBLE : Component.HIDE);
         // The native surface and the fullscreen Image fallback both count as fullscreen video.
-        diagnostics.setFullscreenVideo(showingVideo && !visible);
-        if (visible && showingVideo) repaintLastFrame();
+        diagnostics.setFullscreenVideo(showingVideo && !visible && !mediaVisible);
+        if (visible && showingVideo && !mediaVisible) repaintLastFrame();
         picture.setFocusable(visible ? Component.FOCUS_DISABLE : Component.FOCUS_ENABLE);
         if (visible) settingsButton.requestFocus();
         else picture.requestFocus();
@@ -495,7 +501,7 @@ public final class MainAbility extends Ability {
         if (panel.getVisibility() != Component.VISIBLE) setPanelVisible(true);
         else if (settingsPane.getVisibility() == Component.VISIBLE) openPane(settingsPane);
         else if (diagnosticsPane.getVisibility() == Component.VISIBLE) openPane(diagnosticsPane);
-        else if (showingVideo) setPanelVisible(false);
+        else if (showingVideo || media.active()) setPanelVisible(false);
         else super.onBackPressed();
     }
 
@@ -530,22 +536,22 @@ public final class MainAbility extends Ability {
 
     private boolean canManagePairing() {
         return starting && !closing && readyBridge != null && readyBridge == bridge &&
-            TvStandby.idleForSettings(stats.idleForRestart, stats.clients, connections, showingVideo) &&
+            TvStandby.idleForSettings(stats.idleForRestart, stats.clients, connections, showingVideo || media.active()) &&
             !clearRequest.pending() && !idleStop.pending();
     }
 
     private void refresh() {
         boolean homePane = settingsPane.getVisibility() != Component.VISIBLE &&
             diagnosticsPane.getVisibility() != Component.VISIBLE;
-        if (starting && !closing && bridge != null && connections == 0 && !showingVideo) {
+        if (starting && !closing && bridge != null && connections == 0 && !showingVideo && !media.active()) {
             status.setText(TvStandby.discoveryStatus(stats.discoveryState));
         }
         String serviceText = TvStandby.serviceText(stats.serviceName, starting && !closing ? stats.discoveryState : 0,
-            connections > 0 || showingVideo, homePane);
+            connections > 0 || showingVideo || media.active(), homePane);
         if (!serviceText.equals(service.getText())) service.setText(serviceText);
         service.setVisibility(serviceText.isEmpty() ? Component.HIDE : Component.VISIBLE);
         enable(pairingButton, !starting ? !clearRequest.pending() : canManagePairing());
-        enable(hidePanelButton, showingVideo);
+        enable(hidePanelButton, showingVideo || media.active());
         metrics.setText("连接数 " + connections + "   帧 " + stats.videoFrames + "   解码 " + decoded +
             (pictureWidth > 0 ? "   实际接收 " + dimensions(pictureWidth, pictureHeight) : ""));
         if (settingsPane.getVisibility() == Component.VISIBLE) {
@@ -691,6 +697,7 @@ public final class MainAbility extends Ability {
         boolean next = !audioEnabled;
         if (!saveSetting("投屏声音", () -> preferences.putBoolean("audioEnabled", next))) return;
         audioEnabled = next;
+        media.setMuted(!next);
         audio.setEnabled(audioEnabled);
         command(3, audioEnabled ? 1 : 0, 0);
         diagnostics.event(audioEnabled ? "已开启投屏声音" : "电视已静音");
@@ -814,12 +821,15 @@ public final class MainAbility extends Ability {
     }
 
     private void command(int code, int first, int second) {
+        sendCommand(ByteBuffer.allocate(12).putInt(code).putInt(first).putInt(second).array());
+    }
+
+    private void sendCommand(byte[] message) {
         Socket client = bridge;
         if (client == null || closing || destroyed) return;
         commands.execute(() -> {
             if (client != bridge || closing) return;
             try {
-                byte[] message = ByteBuffer.allocate(12).putInt(code).putInt(first).putInt(second).array();
                 client.getOutputStream().write(message);
             } catch (IOException error) {
                 try { client.close(); } catch (IOException ignored) {}
@@ -830,6 +840,8 @@ public final class MainAbility extends Ability {
     private void pollStats(Socket client) {
         if (client != bridge || closing || destroyed) return;
         if (diagnosticsPane.getVisibility() == Component.VISIBLE) refresh(); // Expire rates even if the bridge stalls.
+        media.report();
+        command(7, 0, 0);
         command(4, 1, runningPinMode != 0 ? 1 : 0); // Include the service name and any current PIN.
         getUITaskDispatcher().delayDispatch(() -> pollStats(client), 1000);
     }
@@ -922,7 +934,9 @@ public final class MainAbility extends Ability {
                     command(3, audioEnabled ? 1 : 0, 0);
                     pollStats(client);
                 });
-                while (!closing) readPacket(input, nameSetting);
+                TvMediaState.ImageTransfer photos = new TvMediaState.ImageTransfer();
+                TvMediaState.ImageTransfer covers = new TvMediaState.ImageTransfer();
+                while (!closing) readPacket(input, nameSetting, photos, covers);
             }
         } catch (Exception error) {
             if (!closing) {
@@ -932,6 +946,7 @@ public final class MainAbility extends Ability {
         } finally {
             stopReceiver();
             bridge = null;
+            receivedMedia = new TvMediaState();
             listener = null;
             releaseDecoder();
             audio.close();
@@ -951,6 +966,7 @@ public final class MainAbility extends Ability {
                 readyBridge = null;
                 idleStop = new TvControlRequest();
                 if (destroyed) return;
+                media.clear();
                 showPairingCode("");
                 diagnostics.resetRates();
                 connections = decoded = videoWidth = videoHeight = 0;
@@ -971,11 +987,42 @@ public final class MainAbility extends Ability {
         }
     }
 
-    private void readPacket(DataInputStream input, String nameSetting) throws IOException {
+    private void readPacket(DataInputStream input, String nameSetting, TvMediaState.ImageTransfer photos,
+                            TvMediaState.ImageTransfer covers) throws IOException {
         int length = input.readInt();
         int width = input.readInt();
         int height = input.readInt();
         long timestamp = input.readLong();
+        if (length == -9 || length == -10) {
+            (length == -9 ? photos : covers).read(input, timestamp, width, height);
+            return;
+        }
+        if (length == -8) {
+            TvMediaState.Artwork photo = photos.take();
+            TvMediaState.Artwork cover = covers.take();
+            TvMediaState next = TvMediaState.read(input, width == 1, photo != null ? photo : receivedMedia.photo,
+                cover != null ? cover : receivedMedia.cover);
+            receivedMedia = next;
+            Socket client = bridge;
+            getUITaskDispatcher().asyncDispatch(() -> {
+                if (destroyed || closing || client != bridge || next != receivedMedia) return;
+                boolean previouslyActive = media.active();
+                if (next.active() && showingVideo) clearPicture();
+                media.apply(next);
+                if (next.active()) {
+                    status.setText(next.videoId != 0 ? "正在播放视频" : next.photo != null ? "正在显示照片" : "正在播放音乐");
+                    if (!previouslyActive && settingsPane.getVisibility() != Component.VISIBLE &&
+                        diagnosticsPane.getVisibility() != Component.VISIBLE) setPanelVisible(false);
+                } else if (previouslyActive) {
+                    status.setText(connections > 0 ? "发送端已连接" : "等待连接");
+                    setPanelVisible(true);
+                    repaintLastFrame();
+                }
+                syncScreenOn();
+                refresh();
+            });
+            return;
+        }
         if (length == -1) {
             Stats snapshot = Stats.read(input);
             snapshot.discoveryState = width;
@@ -997,7 +1044,7 @@ public final class MainAbility extends Ability {
                     diagnostics.event(negotiationResult);
                 }
                 if (!idleStop.pending() && !clearRequest.pending() &&
-                    TvStandby.idleForSettings(snapshot.idleForRestart, snapshot.clients, connections, showingVideo)) {
+                    TvStandby.idleForSettings(snapshot.idleForRestart, snapshot.clients, connections, showingVideo || media.active())) {
                     // Compare the setting captured at launch, independent of any mDNS collision suffix.
                     boolean nameChanged = !nameSetting.equals(TvDeviceName.currentSetting());
                     if (needsProfileRestart() || runningPinMode != pinMode || nameChanged) {
@@ -1092,8 +1139,8 @@ public final class MainAbility extends Ability {
                     nativePending = false;
                     negotiationResult = "";
                     stats = new Stats();
-                    clearPicture();
-                } else if (!showingVideo) {
+                    if (!media.active()) clearPicture();
+                } else if (!showingVideo && !media.active()) {
                     status.setText("发送端已连接");
                 }
                 refresh();
@@ -1295,7 +1342,7 @@ public final class MainAbility extends Ability {
         Frame frame = readyPicture.getAndSet(null);
         PixelMap next = frame == null ? null : frame.image;
         try {
-            if (frame == null || !isCurrent(frame.source)) return;
+            if (frame == null || !isCurrent(frame.source) || media.active()) return;
             picture.setPixelMap(next);
             PixelMap previous = displayed;
             displayed = next;
@@ -1357,6 +1404,7 @@ public final class MainAbility extends Ability {
 
     private void stopFromPanel() {
         if (!starting || closing) return;
+        media.clear();
         showPairingCode("");
         diagnostics.resetRates();
         status.setText("正在停止");
@@ -1384,6 +1432,7 @@ public final class MainAbility extends Ability {
         restartRequested = false;
         stopReceiver();
         commands.shutdownNow();
+        if (media != null) media.close();
         if (videoLayer != null) videoLayer.dispose();
         // Let an in-flight converter finish and discard its result on the destroyed check.
         presentation.shutdown();

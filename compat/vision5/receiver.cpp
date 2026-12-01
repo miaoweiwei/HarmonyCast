@@ -3,8 +3,10 @@
 #include "airplay_events.h"
 #include "audio_renderer.h"
 #include "audio.h"
+#include "media_snapshot.h"
 
 #include <arpa/inet.h>
+#include <algorithm>
 #include <netinet/tcp.h>
 #include <cerrno>
 #include <csignal>
@@ -16,6 +18,7 @@
 #include <sys/prctl.h>
 #endif
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 namespace {
@@ -81,17 +84,92 @@ void send_pairing_pin() {
     if (send_header(-5, static_cast<int>(length), 0) && length) send_bytes(pin, length);
 }
 
+bool send_u32(uint32_t value) {
+    value = htonl(value);
+    return send_bytes(&value, sizeof(value));
+}
+
+bool send_u64(uint64_t value) {
+    return send_u32(value >> 32) && send_u32(static_cast<uint32_t>(value));
+}
+
+bool send_double(double value) {
+    uint64_t bits;
+    static_assert(sizeof(value) == sizeof(bits));
+    std::memcpy(&bits, &value, sizeof(bits));
+    return send_u64(bits);
+}
+
+bool send_text(const std::string &value) {
+    return send_u32(value.size()) && send_bytes(value.data(), value.size());
+}
+
+constexpr size_t artwork_chunk_bytes = 32768;
+
+bool send_artwork_chunks(const std::shared_ptr<const MediaImage> &image, uint64_t previous_id, int type) {
+    if (!image || image->id == previous_id || image->bytes.size() <= artwork_chunk_bytes) return true;
+    const size_t size = image->bytes.size();
+    for (size_t offset = 0; offset < size; offset += artwork_chunk_bytes) {
+        // Mirror, PCM and control packets can be delivered between complete artwork chunks.
+        std::lock_guard<std::mutex> lock(bridge_lock);
+        const size_t remaining = size - offset;
+        if (!send_header(type, size, offset, image->id) ||
+            !send_bytes(image->bytes.data() + offset, std::min(artwork_chunk_bytes, remaining))) return false;
+    }
+    return true;
+}
+
+bool send_artwork(const std::shared_ptr<const MediaImage> &image, uint64_t previous_id) {
+    if (!image) return send_u64(0) && send_u32(0);
+    if (!send_u64(image->id)) return false;
+    if (image->id == previous_id || image->bytes.size() > artwork_chunk_bytes) return send_u32(UINT32_MAX);
+    return send_u32(image->bytes.size()) && send_bytes(image->bytes.data(), image->bytes.size());
+}
+
+// Only the control reader polls media. Mirror and PCM callbacks do not copy artwork.
+void send_media(uint64_t &revision, uint64_t &photo, uint64_t &cover) {
+    auto m = media_snapshot(revision);
+    if (m.revision == revision) return;
+    if (!send_artwork_chunks(m.photo, photo, -9) || !send_artwork_chunks(m.cover, cover, -10)) return;
+    std::lock_guard<std::mutex> lock(bridge_lock);
+    if (!send_header(-8, m.audio_active, 0, m.revision) ||
+        !send_artwork(m.photo, photo) || !send_artwork(m.cover, cover) ||
+        !send_text(m.title) || !send_text(m.artist) || !send_text(m.album) || !send_text(m.video.url) ||
+        !send_u64(m.position_ms) || !send_u64(m.duration_ms) || !send_u64(m.video.id) ||
+        !send_u64(m.video.seek_revision) || !send_double(m.video.start_fraction) ||
+        !send_double(m.video.seek_seconds) || !send_double(m.video.rate)) return;
+    revision = m.revision;
+    photo = m.photo ? m.photo->id : 0;
+    cover = m.cover ? m.cover->id : 0;
+}
+
+bool read_control(void *data, size_t length) {
+    char *next = static_cast<char *>(data);
+    while (length) {
+        const ssize_t count = recv(bridge_socket, next, length, 0);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return false;
+        next += count;
+        length -= count;
+    }
+    return true;
+}
+
+uint64_t read_u64(const uint32_t *words) {
+    return (static_cast<uint64_t>(ntohl(words[0])) << 32) | ntohl(words[1]);
+}
+
+double read_double(const uint32_t *words) {
+    uint64_t bits = read_u64(words);
+    double value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
 void handle_controls(const char *keyfile) {
     uint32_t words[3];
-    while (true) {
-        size_t received = 0;
-        while (received < sizeof(words)) {
-            const ssize_t count = recv(bridge_socket, reinterpret_cast<char *>(words) + received,
-                                       sizeof(words) - received, 0);
-            if (count < 0 && errno == EINTR) continue;
-            if (count <= 0) return;
-            received += count;
-        }
+    uint64_t revision = 0, photo = 0, cover = 0;
+    while (read_control(words, sizeof(words))) {
         const int x = ntohl(words[1]), y = ntohl(words[2]);
         switch (ntohl(words[0])) {
         case 1:
@@ -122,6 +200,19 @@ void handle_controls(const char *keyfile) {
             send_header(-7, x, stopped);
             break;
         }
+        case 7:
+            send_media(revision, photo, cover);
+            break;
+        case 8: {
+            uint32_t report[7];
+            if (!read_control(report, sizeof(report))) return;
+            media_report_video(read_u64(words + 1), read_double(report), read_double(report + 2),
+                               read_double(report + 4), ntohl(report[6]) != 0);
+            break;
+        }
+        case 9:
+            media_finish_video(read_u64(words + 1));
+            break;
         default:
             return;
         }
@@ -200,6 +291,8 @@ int main(int argc, char **argv) {
     const int no_delay = 1;
     if (setsockopt(bridge_socket, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay)) != 0)
         std::perror("loopback bridge TCP_NODELAY");
+    const timeval write_timeout{5, 0};
+    if (setsockopt(bridge_socket, SOL_SOCKET, SO_SNDTIMEO, &write_timeout, sizeof(write_timeout)) != 0) return 3;
     if (cast_start(&config) != 0) return 4;
     {
         std::lock_guard<std::mutex> lock(bridge_lock);

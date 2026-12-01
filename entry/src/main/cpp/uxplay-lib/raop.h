@@ -32,6 +32,7 @@ extern "C" {
 #endif
 
 typedef struct raop_s raop_t;
+typedef struct http_request_s http_request_t;
 
 #define CODEC_LIST "AVC:HEVC:VP9:AV1:"
 typedef enum hls_video_codec_e {
@@ -104,13 +105,20 @@ struct raop_callbacks_s {
     void  (*audio_stop_coverart_rendering) (void* cls);
     void  (*audio_remote_control_id)(void *cls, const char *dacp_id, const char *active_remote_header);
     void  (*audio_set_progress)(void *cls, uint32_t *start, uint32_t *curr, uint32_t *end);
-    void  (*audio_get_format)(void *cls, unsigned char *ct, unsigned short *spf, bool *usingScreen, bool *isMedia, uint64_t *audioFormat);
+    void  (*audio_get_format)(void *cls, unsigned char *ct, unsigned short *spf, bool usingScreen, unsigned int sample_rate, unsigned int channels);
     void  (*mirror_video_running)(void *cls, bool is_running);
     void  (*report_client_request) (void *cls, char *deviceid, char *model, char *name, bool *admit);
     void  (*display_pin) (void *cls, char * pin);
     bool  (*register_client) (void *cls, const char *pk_str);
     bool  (*check_register) (void *cls, const char *pk_str);
     void  (*export_dacp) (void *cls, const char *active_remote, const char *dacp_id);
+    /* Direct media HTTP runs only after the connection satisfies the active PIN policy. */
+    int (*direct_media)(void *connection, const unsigned char *peer, int peer_len, unsigned zone,
+                        const unsigned char *paired_key, http_request_t *request,
+                        char **body, int *body_len, const char **content_type);
+    int (*direct_poll)(void *connection, char *out, size_t capacity);
+    bool (*direct_reply)(void *connection, int status, const void *body, size_t length);
+    void (*direct_disconnected)(void *connection);
     /* for HLS video player controls */
     void  (*on_video_play) (void *cls, const char *location, const float start_position);
     void  (*on_video_scrub) (void *cls, const float position);

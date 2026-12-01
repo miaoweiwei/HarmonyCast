@@ -142,17 +142,21 @@ static void digest_setup(raop_conn_t *conn, const char *authorization, int expec
     http_response_destroy(response);
 }
 
-static void sender_digest(char out[512], const char *code, const char *nonce) {
+static void make_sender_digest(char out[512], const char *code, const char *nonce, const char *method, const char *uri) {
     char buffer[256];
     snprintf(buffer, sizeof(buffer), "AirPlay:raop:%s", code);
     char *ha1 = get_md5(buffer);
-    snprintf(buffer, sizeof(buffer), "SETUP:%s", digest_uri);
+    snprintf(buffer, sizeof(buffer), "%s:%s", method, uri);
     char *ha2 = get_md5(buffer);
     snprintf(buffer, sizeof(buffer), "%s:%s:%s", ha1, nonce, ha2);
     char *result = get_md5(buffer);
     snprintf(out, 512, "Digest username=\"AirPlay\", realm=\"raop\", nonce=\"%s\", uri=\"%s\", response=\"%s\"",
-             nonce, digest_uri, result);
+             nonce, uri, result);
     free(ha1); free(ha2); free(result);
+}
+
+static void sender_digest(char out[512], const char *code, const char *nonce) {
+    make_sender_digest(out, code, nonce, "SETUP", digest_uri);
 }
 
 static void each_connection(void) {
@@ -195,10 +199,120 @@ static void each_connection(void) {
     puts("PASS per-connection RTSP Digest: fresh code, native challenge, retry, expiry, takeover isolation and media reuse");
 }
 
+// The protocol dispatcher uses the running RTP workers, independently of open
+// TCP connections. The host fixtures model their lifecycle without real devices.
+static raop_conn_t live_control;
+static int audio_running, mirror_running, direct_calls;
+void *httpd_get_connection_by_type(httpd_t *httpd, connection_type_t type, int instance) {
+    return type == CONNECTION_TYPE_RAOP && instance == 1 ? &live_control : NULL;
+}
+int raop_rtp_is_running(raop_rtp_t *rtp) { return audio_running; }
+int raop_rtp_mirror_is_running(raop_rtp_mirror_t *mirror) { return mirror_running; }
+void raop_rtp_stop(raop_rtp_t *rtp) { audio_running = 0; }
+void raop_rtp_mirror_stop(raop_rtp_mirror_t *mirror) { mirror_running = 0; }
+void raop_rtp_destroy(raop_rtp_t *rtp) { assert(false); }
+void raop_rtp_mirror_destroy(raop_rtp_mirror_t *mirror) { assert(false); }
+int httpd_set_connection_type(httpd_t *http, void *context, connection_type_t type) {
+    (void)http; (void)context; (void)type;
+    return 0;
+}
+int httpd_count_connection_type(httpd_t *http, connection_type_t type) { return 0; }
+static void reset_video(void *ctx, reset_type_t reason) { assert(reason == RESET_TYPE_RTP_SHUTDOWN); }
+const char *dnssd_get_hw_addr(dnssd_t *dnssd, int *len) { *len = 6; return "ABCDEF"; }
+uint64_t dnssd_get_airplay_features(dnssd_t *dnssd) { return 0; }
+static int accept_direct(void *socket, const unsigned char *peer, int peer_len, unsigned zone,
+                         const unsigned char *key, http_request_t *request, char **body, int *len,
+                         const char **type) {
+    direct_calls++;
+    return 200;
+}
+static void expect_direct(raop_conn_t *conn, const char *request_line, const char *auth, int expected) {
+    char wire[1024];
+    int size = snprintf(wire, sizeof(wire), "%s HTTP/1.1\r\nHost: localhost\r\n%s%s%s"
+                        "Content-Length: 0\r\n\r\n", request_line, auth ? "Authorization: " : "",
+                        auth ? auth : "", auth ? "\r\n" : "");
+    http_request_t *request = http_request_init();
+    assert(!http_request_add_data(request, wire, size) && http_request_is_complete(request));
+    http_response_t *response = NULL;
+    assert(direct_http_request(conn, request, &response));
+    const char *data = http_response_get_data(response, &size);
+    assert(size > 12 && !memcmp(data, "HTTP/1.1 ", 9) && atoi(data + 9) == expected);
+    assert(size < sizeof(wire));
+    memcpy(wire, data, size);
+    wire[size] = 0;
+    assert(strstr(wire, "Content-Length: 0\r\n"));
+    http_request_destroy(request);
+    http_response_destroy(response);
+}
+static void teardown_both(raop_conn_t *owner) {
+    plist_t cmd = plist_new_dict(), streams = plist_new_array();
+    for (int i = 0; i < 2; ++i) {
+        plist_t stream = plist_new_dict();
+        plist_dict_set_item(stream, "type", plist_new_uint(i ? 110 : 96));
+        plist_array_append_item(streams, stream);
+    }
+    plist_dict_set_item(cmd, "streams", streams);
+    char *body = NULL;
+    uint32_t size = 0;
+    plist_to_bin(cmd, &body, &size);
+    plist_free(cmd);
+    http_request_t *request = http_request_init();
+    char hdr[200];
+    int hlen = snprintf(hdr, sizeof(hdr), "TEARDOWN /stream RTSP/1.0\r\nCSeq: 2\r\n"
+                        "Content-Length: %u\r\n\r\n", size);
+    http_request_add_data(request, hdr, hlen);
+    http_request_add_data(request, body, size);
+    plist_mem_free(body);
+    assert(http_request_is_complete(request));
+    http_response_t *response = http_response_create();
+    http_response_init(response, "RTSP/1.0", 200, "OK");
+    char *reply = NULL;
+    int reply_size = 0;
+    raop_handler_teardown(owner, request, response, &reply, &reply_size);
+    http_request_destroy(request);
+    http_response_destroy(response);
+}
+static void media_arbitration(void) {
+    raop_t receiver = {0};
+    receiver.callbacks.direct_media = accept_direct;
+    receiver.callbacks.video_reset = reset_video;
+    receiver.logger = logger_init();
+    logger_set_level(receiver.logger, LOGGER_EMERG);
+    live_control.raop = &receiver;
+    receiver.callbacks.display_pin = display;
+    unsigned char ip[4] = {127,0,0,1};
+    raop_conn_t remote = {.raop=&receiver, .remote=ip, .remotelen=4};
+    live_control.raop_rtp = (raop_rtp_t *)&audio_running;
+    live_control.raop_rtp_mirror = (raop_rtp_mirror_t *)&mirror_running;
+    expect_direct(&remote, "PUT /photo", NULL, 200);
+    audio_running = 1;
+    expect_direct(&remote, "PUT /photo", NULL, 409);
+    mirror_running = 1;
+    audio_running = 0;
+    expect_direct(&remote, "POST /play", NULL, 409);
+    audio_running = 1;
+    teardown_both(&live_control);
+    assert(!audio_running && !mirror_running);
+    expect_direct(&remote, "POST /play", NULL, 200);
+    assert(direct_calls == 2);
+    receiver.pin_mode = ACCESS_SESSION_CODE;
+    expect_direct(&remote, "PUT /photo", NULL, 401);
+    // Authentication is bound to this method and path, as it is for RTSP SETUP.
+    char fields[512];
+    make_sender_digest(fields, shown_pin, receiver.nonce, "PUT", "/photo");
+    expect_direct(&remote, "PUT /photo", fields, 200);
+    expect_direct(&remote, "PUT /photo", NULL, 200);
+    raop_conn_t reconnect = {.raop=&receiver, .remote=ip, .remotelen=4};
+    expect_direct(&reconnect, "PUT /photo", NULL, 401);
+    logger_destroy(receiver.logger);
+    puts("PASS direct HTTP: active RTP excludes photo and URL playback, idle control permits it, Digest on reconnect");
+}
+
 int main(void) {
     // Native password-mode senders complete FairPlay before the protected SETUP.
     assert(pin_request_access(2, false, "RTSP/1.0", "POST", "/fp-setup", false) == PIN_PREFLIGHT);
     each_connection();
+    media_arbitration();
     const char *user = "10:22:33:44:55:66";
     int result = 0;
     raop_t receiver = { .pin = 1, .pin_mode = ACCESS_PAIRED };

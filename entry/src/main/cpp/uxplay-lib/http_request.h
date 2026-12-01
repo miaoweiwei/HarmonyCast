@@ -20,11 +20,14 @@
 typedef struct http_request_s http_request_t;
 
 http_request_t *http_request_init(void);
+http_request_t *http_reverse_response_init(void);
+int http_reverse_status(http_request_t *request);
 
 int http_request_add_data(http_request_t *request, const char *data, size_t datalen);
 int http_request_add_event_data(http_request_t *request, const char *data, size_t datalen);
 bool http_request_parse_event_data(http_request_t *request, char **header, size_t *header_len, char **body, size_t *body_len);
 int http_request_is_complete(http_request_t *request);
+bool http_request_body_too_large(http_request_t *request);
 int http_request_has_error(http_request_t *request);
 
 const char *http_request_get_error_name(http_request_t *request);

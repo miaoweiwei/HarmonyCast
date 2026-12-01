@@ -42,6 +42,7 @@ extern "C" {
 }
 
 #include "display_profile.h"
+#include "media_snapshot.h"
 #include "video_decoder.h"
 #include "airplay_events.h"
 
@@ -632,6 +633,93 @@ static napi_value n_get_stats(napi_env env, napi_callback_info info) {
 }
 /* XComponent supplies decimal uint64 IDs. Older callers can still pass an
  * integral JS number when its full value is exactly representable. */
+static bool media_number(napi_env env, napi_value object, const char *key, double number) {
+    napi_value value;
+    return napi_create_double(env, number, &value) == napi_ok &&
+           napi_set_named_property(env, object, key, value) == napi_ok;
+}
+
+static bool media_text(napi_env env, napi_value object, const char *key, const std::string &text) {
+    napi_value value;
+    return napi_create_string_utf8(env, text.data(), text.size(), &value) == napi_ok &&
+           napi_set_named_property(env, object, key, value) == napi_ok;
+}
+
+static bool read_media_id(napi_env env, napi_value arg, uint64_t &id) {
+    double value;
+    if (napi_get_value_double(env, arg, &value) != napi_ok || !std::isfinite(value) ||
+        value != std::trunc(value) || value < 0 || value > 9007199254740991.0) return false;
+    id = static_cast<uint64_t>(value);
+    return true;
+}
+
+static napi_value n_get_media(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    uint64_t known_revision = 0, known_image = 0;
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc != 2 ||
+        !read_media_id(env, args[0], known_revision) || !read_media_id(env, args[1], known_image)) return nullptr;
+    MediaSnapshot item = media_snapshot(known_revision);
+    if (item.revision == known_revision) return nullptr;
+    const bool music = item.audio_active || item.cover || !item.title.empty() ||
+                       !item.album.empty() || !item.artist.empty() || item.duration_ms > 0 || item.position_ms > 0;
+    const char *kind = item.video.id ? "video" : item.photo ? "photo" : music ? "music" : "";
+    const auto picture = item.video.id ? nullptr : item.photo ? item.photo : item.cover;
+    napi_value out;
+    if (napi_create_object(env, &out) != napi_ok ||
+        !media_number(env, out, "revision", item.revision) || !media_text(env, out, "kind", kind) ||
+        !media_number(env, out, "imageId", picture ? picture->id : 0) ||
+        !media_text(env, out, "title", item.title) || !media_text(env, out, "artist", item.artist) ||
+        !media_text(env, out, "album", item.album) ||
+        !media_number(env, out, "positionMs", item.duration_ms > 0 || item.position_ms > 0 ? item.position_ms : -1) ||
+        !media_number(env, out, "durationMs", item.duration_ms > 0 ? item.duration_ms : -1)) return nullptr;
+    if (picture && picture->id != known_image) {
+        napi_value buffer;
+        void *bytes;
+        if (napi_create_arraybuffer(env, picture->bytes.size(), &bytes, &buffer) != napi_ok) return nullptr;
+        std::memcpy(bytes, picture->bytes.data(), picture->bytes.size());
+        if (napi_set_named_property(env, out, "imageData", buffer) != napi_ok) return nullptr;
+    }
+    if (item.video.id) {
+        napi_value command;
+        const MediaVideo &video = item.video;
+        if (napi_create_object(env, &command) != napi_ok ||
+            !media_number(env, command, "id", video.id) || !media_text(env, command, "url", video.url) ||
+            !media_number(env, command, "startFraction", video.start_fraction) ||
+            !media_number(env, command, "seekRevision", video.seek_revision) ||
+            !media_number(env, command, "seekSeconds", video.seek_seconds) ||
+            !media_number(env, command, "rate", video.rate) ||
+            napi_set_named_property(env, out, "video", command) != napi_ok) return nullptr;
+    }
+    return out;
+}
+
+static napi_value n_report_media_video(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value args[5];
+    uint64_t id;
+    double position, duration, rate;
+    bool ready;
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) == napi_ok && argc == 5 &&
+        read_media_id(env, args[0], id) &&
+        napi_get_value_double(env, args[1], &position) == napi_ok &&
+        napi_get_value_double(env, args[2], &duration) == napi_ok &&
+        napi_get_value_double(env, args[3], &rate) == napi_ok &&
+        napi_get_value_bool(env, args[4], &ready) == napi_ok) {
+        media_report_video(id, position, duration, rate, ready);
+    }
+    return nullptr;
+}
+
+static napi_value n_finish_media_video(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value arg;
+    uint64_t id;
+    if (napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr) == napi_ok && argc == 1 &&
+        read_media_id(env, arg, id)) media_finish_video(id);
+    return nullptr;
+}
+
 static uint64_t read_surface_id(napi_env env, napi_value value) {
     napi_valuetype type;
     if (napi_typeof(env, value, &type) != napi_ok) return 0;
@@ -722,6 +810,9 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "stopIfIdle", nullptr, n_stop_if_idle, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "isRunning", nullptr, n_is_running, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setAudioEnabled", nullptr, n_set_audio_enabled, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "getMediaSnapshot", nullptr, n_get_media, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "reportMediaVideo", nullptr, n_report_media_video, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "finishMediaVideo", nullptr, n_finish_media_video, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "getStats", nullptr, n_get_stats, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "supportsVideoMode", nullptr, n_supports_video_mode, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setDisplaySize", nullptr, n_set_display_size, nullptr, nullptr, nullptr, napi_default, nullptr },

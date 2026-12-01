@@ -130,6 +130,8 @@ struct raop_conn_s {
     bool authenticated; /* digest authentication */
     bool pin_key_checked;
     bool pin_verified;
+    unsigned char verified_peer_key[ED25519_KEY_SIZE];
+    bool direct_http;
     bool counted;
     bool have_active_remote;
 };
@@ -202,6 +204,89 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
     return conn;
 }
 
+// HTTP and RTSP SETUP/TEARDOWN run on the same httpd thread. The workers
+// can end independently, so query their synchronized running flags directly.
+static bool
+raop_media_running(raop_t *raop) {
+    for (int i = 1; ; ++i) {
+        raop_conn_t *owner = httpd_get_connection_by_type(raop->httpd, CONNECTION_TYPE_RAOP, i);
+        if (!owner) return false;
+        if ((owner->raop_rtp && raop_rtp_is_running(owner->raop_rtp)) ||
+            (owner->raop_rtp_mirror && raop_rtp_mirror_is_running(owner->raop_rtp_mirror))) return true;
+    }
+}
+
+// Native direct media uses short HTTP connections, independently of the legacy
+// reverse-HLS player. Keep HTTP credentials and bodies out of diagnostic logs.
+static bool
+direct_http_request(raop_conn_t *conn, http_request_t *request, http_response_t **out) {
+    raop_t *raop = conn->raop;
+    if (!raop->callbacks.direct_media || strcmp(http_request_get_protocol(request), "HTTP/1.1")) return false;
+    const char *method = http_request_get_method(request);
+    const char *url = http_request_get_url(request);
+    bool get = !strcmp(method, "GET"), post = !strcmp(method, "POST");
+    bool server_info = get && !strcmp(url, "/server-info");
+    raop_handler_t pairing = NULL;
+    if (post && raop->pin_mode == ACCESS_PAIRED) {
+        if (!strcmp(url, "/pair-pin-start")) pairing = raop_handler_pairpinstart;
+        else if (!strcmp(url, "/pair-setup-pin")) pairing = raop_handler_pairsetup_pin;
+        else if (!strcmp(url, "/pair-verify")) pairing = raop_handler_pairverify;
+    }
+    bool features = get && !strcmp(url, "/slideshow-features");
+    bool reverse = post && !strcmp(url, "/reverse");
+    bool media = reverse || features || (!strcmp(method, "PUT") &&
+                 (!strcmp(url, "/photo") || !strcmp(url, "/slideshows/1"))) ||
+        (post && (!strcmp(url, "/play") || !strcmp(url, "/stop") ||
+                  !strncmp(url, "/scrub?", 7) || !strncmp(url, "/rate?", 6))) ||
+        (get && (!strcmp(url, "/scrub") || !strcmp(url, "/playback-info")));
+    if (!media && !server_info && !pairing) return false;
+    conn->direct_http = true;
+    char *body = NULL;
+    int body_len = 0;
+    http_response_t *response = *out = http_response_create();
+    http_response_init(response, "HTTP/1.1", 200, "OK");
+    if (server_info) {
+        http_handler_server_info(conn, request, response, &body, &body_len);
+    } else if (features) {
+        const char *type = NULL;
+        int code = raop->callbacks.direct_media(conn, conn->remote, conn->remotelen, conn->zone_id,
+                                     NULL, request, &body, &body_len, &type);
+        http_response_init(response, "HTTP/1.1", code, code == 200 ? "OK" : "Request Failed");
+        if (type) http_response_add_header(response, "Content-Type", type);
+    } else if (pairing) {
+        pairing(conn, request, response, &body, &body_len);
+    } else if (raop->pin_mode == ACCESS_PAIRED && !conn->pin_verified) {
+        http_response_init(response, "HTTP/1.1", 470, "Client Authentication Failure");
+    } else if (raop->pin_mode != ACCESS_SESSION_CODE || conn->authenticated ||
+               authorize_session_code(conn, request, response)) {
+        const char *type = NULL;
+        int status = raop_media_running(raop) ? 409 :
+            raop->callbacks.direct_media(conn, conn->remote, conn->remotelen, conn->zone_id,
+            raop->pin_mode == ACCESS_PAIRED ? conn->verified_peer_key : NULL, request, &body, &body_len, &type);
+        const char *reason = status == 200 ? "OK" : status == 400 ? "Bad Request" :
+            status == 403 ? "Forbidden" : status == 409 ? "Conflict" : status == 412 ? "Precondition Failed" :
+            status == 413 ? "Payload Too Large" : status == 415 ? "Unsupported Media Type" :
+            status == 501 ? "Not Implemented" : "Request Failed";
+        http_response_init(response, "HTTP/1.1", status, reason);
+        if (status == 101 && reverse) {
+            http_response_init(response, "HTTP/1.1", 101, "Switching Protocols");
+            http_response_add_header(response, "Connection", "Upgrade");
+            http_response_add_header(response, "Upgrade", "PTTH/1.0");
+            conn->connection_type = CONNECTION_TYPE_DIRECT_EVENT;
+            httpd_set_connection_type(raop->httpd, conn, CONNECTION_TYPE_DIRECT_EVENT);
+        }
+        if (type) http_response_add_header(response, "Content-Type", type);
+        if (status == 200 && !conn->counted && raop->callbacks.conn_init) {
+            conn->counted = true;
+            raop->callbacks.conn_init(raop->callbacks.cls);
+        }
+    }
+    http_response_add_header(response, "Server", "AirTunes/"GLOBAL_VERSION);
+    http_response_finish(response, body, body_len);
+    free(body);
+    return true;
+}
+
 static void
 conn_request(void *ptr, http_request_t *request, http_response_t **response) {
     char *response_data = NULL;
@@ -251,6 +336,8 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
         http_response_init(*response, protocol, 431, "Request Header Fields Too Large");
         return;
     }
+
+    if (direct_http_request(conn, request, response)) return;
 
     /* handle CSeq header carefully, as it will be included in response: value should be non-negative int */
     char *cseq = NULL;
@@ -584,6 +671,8 @@ conn_destroy(void *ptr) {
     raop_t *raop = conn->raop;
     logger_log(raop->logger, LOGGER_DEBUG, "Destroying connection");
     airplay_events_owner_ended(conn);
+    if (conn->direct_http && raop->callbacks.direct_disconnected)
+        raop->callbacks.direct_disconnected(conn);
 
     if (raop->pin_owner == conn) {
         // A native password prompt may use a new TCP connection for its reply.
@@ -606,7 +695,7 @@ conn_destroy(void *ptr) {
         raop_ntp_destroy(conn->raop_ntp);
     }
 
-    if (conn->counted && raop->callbacks.video_flush) {
+    if (conn->counted && (!conn->direct_http || conn->connection_type == CONNECTION_TYPE_RAOP) && raop->callbacks.video_flush) {
         raop->callbacks.video_flush(raop->callbacks.cls);
     }
 
@@ -725,6 +814,8 @@ raop_init2(raop_t *raop, int nohold, const char *device_id, const char *keyfile)
     httpd_cbs.conn_init = &conn_init;
     httpd_cbs.conn_request = &conn_request;
     httpd_cbs.conn_destroy = &conn_destroy;
+    httpd_cbs.direct_poll = raop->callbacks.direct_poll;
+    httpd_cbs.direct_reply = raop->callbacks.direct_reply;
 
     /* Initialize the http daemon, (this will take a copy of httpd_cbs) */
     httpd = httpd_init(raop->logger, &httpd_cbs, nohold);

@@ -11,7 +11,7 @@
 /*
  * Audio path.
  *
- * PCM (ct = 1), ALAC (ct = 2) and AAC-ELD (ct = 8) feed the PCM ring buffer
+ * PCM (ct = 1), ALAC (ct = 2), AAC-LC (ct = 4) and AAC-ELD (ct = 8) feed the PCM ring buffer
  * drained by the OHAudio renderer.
  */
 
@@ -62,13 +62,15 @@ struct AudioState {
     int channels = 2;
     int ct = -1;
     void *alac = nullptr;
-    void *eld = nullptr;
+    void *aac = nullptr;
+    int input_rate = 0;
+    int input_channels = 0;
     uint64_t pcm_bytes = 0;
     uint64_t bytes_dropped = 0;
     uint64_t frames = 0;
-    uint64_t eld_errors = 0;
-    uint64_t eld_frames = 0;
-    uint64_t eld_samples = 0;
+    uint64_t aac_errors = 0;
+    uint64_t aac_frames = 0;
+    uint64_t aac_samples = 0;
     uint64_t trims = 0;
     std::atomic<int32_t> peak{0};
     std::atomic<bool> restart_requested{false};
@@ -88,6 +90,18 @@ struct AudioState {
 };
 
 AudioState g_audio;
+
+/* Called with g_audio.lock on format changes, flush and teardown. */
+void clear_decoder_locked() {
+    alac_decoder_destroy(g_audio.alac);
+    g_audio.alac = nullptr;
+    aac_raw_decoder_destroy(g_audio.aac);
+    g_audio.aac = nullptr;
+    g_audio.ct = -1;
+    g_audio.aac_frames = 0;
+    g_audio.aac_samples = 0;
+    g_audio.aac_errors = 0;
+}
 
 /* ---------------- PCM ring buffer ---------------- */
 
@@ -261,7 +275,7 @@ void stop_renderer_locked() {
 int start_renderer_locked(int sample_rate, int channels) {
     AudioState &a = g_audio;
     if (a.renderer != nullptr && a.renderer_started && a.sample_rate == sample_rate &&
-        !a.restart_requested.load(std::memory_order_acquire)) {
+        a.channels == channels && !a.restart_requested.load(std::memory_order_acquire)) {
         return 0;
     }
     if (a.renderer != nullptr) {
@@ -336,6 +350,15 @@ void audio_renderer_push_compressed(const uint8_t *data, size_t len, int ct,
                                     int sample_rate, int channels) {
     if (data == nullptr || len == 0) return;
     std::lock_guard<std::mutex> g(g_audio.lock);
+    if ((channels != 1 && channels != 2) || sample_rate <= 0) return;
+    if (g_audio.ct != ct || g_audio.input_rate != sample_rate || g_audio.input_channels != channels) {
+        clear_decoder_locked();
+        std::lock_guard<std::mutex> consumer(g_audio.ring_consumer);
+        g_audio.ring_read.store(g_audio.ring_write.load(), std::memory_order_release);
+        g_audio.ct = ct;
+        g_audio.input_rate = sample_rate;
+        g_audio.input_channels = channels;
+    }
     g_audio.frames++;
     if (ct == 2) {
         if (g_audio.alac == nullptr) {
@@ -367,24 +390,23 @@ void audio_renderer_push_compressed(const uint8_t *data, size_t len, int ct,
         check_progress_locked();
         return;
     }
-    if (ct == 8) {
-        /* AirPlay mirroring audio: ER AAC ELD, 480 samples per frame. */
-        if (g_audio.eld == nullptr) {
-            g_audio.eld = aac_eld_decoder_create(sample_rate, channels, 480);
-            if (g_audio.eld == nullptr) {
+    if (ct == 4 || ct == 8) {
+        if (g_audio.aac == nullptr) {
+            g_audio.aac = aac_raw_decoder_create(ct, sample_rate, channels, ct == 4 ? 1024 : 480);
+            if (g_audio.aac == nullptr) {
                 OH_LOG_Print(LOG_APP, LOG_ERROR, LOG_DOMAIN, LOG_TAG,
-                             "aac-eld decoder create failed");
+                             "AAC ct=%{public}d decoder create failed", ct);
                 return;
             }
         }
-        int n = aac_eld_decoder_decode(g_audio.eld, data, len, g_audio.pcm.data(),
+        int n = aac_raw_decoder_decode(g_audio.aac, data, len, g_audio.pcm.data(),
                                        kMaxSamplesPerChannel);
         if (n <= 0) {
-            g_audio.eld_errors++;
-            if ((g_audio.eld_errors % 50) == 1) {
+            g_audio.aac_errors++;
+            if ((g_audio.aac_errors % 50) == 1) {
                 OH_LOG_Print(LOG_APP, LOG_WARN, LOG_DOMAIN, LOG_TAG,
-                             "aac-eld decode failed len=%{public}zu errs=%{public}llu",
-                             len, (unsigned long long) g_audio.eld_errors);
+                             "AAC ct=%{public}d decode failed len=%{public}zu errs=%{public}llu",
+                             ct, len, (unsigned long long) g_audio.aac_errors);
             }
             return;
         }
@@ -392,9 +414,9 @@ void audio_renderer_push_compressed(const uint8_t *data, size_t len, int ct,
         ring_push((const uint8_t *) g_audio.pcm.data(),
                   (size_t) n * (size_t) channels * sizeof(int16_t));
         check_progress_locked();
-        g_audio.eld_frames++;
-        g_audio.eld_samples += (uint64_t) n;
-        if ((g_audio.eld_frames % 100) == 1) {
+        g_audio.aac_frames++;
+        g_audio.aac_samples += (uint64_t) n;
+        if ((g_audio.aac_frames % 100) == 1) {
             int peak = 0;
             const int16_t *pp = (const int16_t *) g_audio.pcm.data();
             int total = n * channels;
@@ -408,9 +430,9 @@ void audio_renderer_push_compressed(const uint8_t *data, size_t len, int ct,
                 OH_AudioRenderer_GetVolume(g_audio.renderer, &g_audio.stream_volume);
             }
             OH_LOG_Print(LOG_APP, LOG_INFO, LOG_DOMAIN, LOG_TAG,
-                         "aac-eld ok frames=%{public}llu samples=%{public}llu spf=%{public}d peak=%{public}d rpeak=%{public}d ring=%{public}d state=%{public}d vol=%{public}.3f restarts=%{public}llu",
-                         (unsigned long long) g_audio.eld_frames,
-                         (unsigned long long) g_audio.eld_samples, n, peak,
+                         "%{public}s ok frames=%{public}llu samples=%{public}llu spf=%{public}d peak=%{public}d rpeak=%{public}d ring=%{public}d state=%{public}d vol=%{public}.3f restarts=%{public}llu",
+                         ct == 8 ? "aac-eld" : "aac-lc", (unsigned long long) g_audio.aac_frames,
+                         (unsigned long long) g_audio.aac_samples, n, peak,
                          (int) OH_AudioRenderer_GetPeak(),
                          (int) (g_audio.ring_write.load() - g_audio.ring_read.load()),
                          (int) g_audio.stream_state, g_audio.stream_volume,
@@ -467,6 +489,7 @@ double audio_renderer_get_volume_db(void) {
 
 void audio_renderer_flush(void) {
     std::lock_guard<std::mutex> g(g_audio.lock);
+    clear_decoder_locked();
     std::lock_guard<std::mutex> consumer(g_audio.ring_consumer);
     g_audio.ring_read.store(g_audio.ring_write.load(std::memory_order_acquire), std::memory_order_release);
 }
@@ -479,14 +502,7 @@ void audio_renderer_destroy(void) {
         g_audio.renderer = nullptr;
     }
     g_audio.renderer_started = false;
-    if (g_audio.alac != nullptr) {
-        alac_decoder_destroy(g_audio.alac);
-        g_audio.alac = nullptr;
-    }
-    if (g_audio.eld != nullptr) {
-        aac_eld_decoder_destroy(g_audio.eld);
-        g_audio.eld = nullptr;
-    }
+    clear_decoder_locked();
     g_audio.ring_read.store(0);
     g_audio.ring_write.store(0);
 }

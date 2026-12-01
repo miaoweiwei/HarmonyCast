@@ -128,6 +128,10 @@ add_library(entry SHARED
     ${CMAKE_CURRENT_SOURCE_DIR}/alac_decoder.c
     ${CMAKE_CURRENT_SOURCE_DIR}/aac_eld_decoder.c
     ${CMAKE_CURRENT_SOURCE_DIR}/audio_renderer.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/media_snapshot.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/direct_video.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/slideshow.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/direct_media.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/cast_server.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/airplay_events.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/napi_glue.cpp

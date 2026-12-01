@@ -23,6 +23,7 @@
 #include <stdbool.h>
 
 #include "raop_rtp.h"
+#include "../music_metadata.h"
 #include "raop.h"
 #include "raop_buffer.h"
 #include "netutils.h"
@@ -751,11 +752,11 @@ raop_rtp_set_metadata(raop_rtp_t *raop_rtp, const char *data, int datalen)
 {
     assert(raop_rtp);
 
-    if (datalen <= 0) {
+    if (!data || datalen <= 0 || datalen > FLOWCAST_MUSIC_TAG_LIMIT) {
         return;
     }
     unsigned char *metadata = (unsigned char *) malloc(datalen);
-    assert(metadata);
+    if (!metadata) return;
     memcpy(metadata, data, datalen);
 
     /* Set metadata in thread instead */
@@ -773,15 +774,17 @@ raop_rtp_set_coverart(raop_rtp_t *raop_rtp, const char *data, int datalen)
 {
     assert(raop_rtp);
 
-    if (datalen <= 0) {
+    if (datalen < 0 || datalen > FLOWCAST_COVER_LIMIT || (datalen && !data)) {
         return;
     }
-    unsigned char *coverart = (unsigned char *) malloc(datalen);
-    assert(coverart);
-    memcpy(coverart, data, datalen);
+    /* A zero-length queued update is an explicit cover removal. */
+    unsigned char *coverart = (unsigned char *) malloc(datalen ? (size_t)datalen : 1);
+    if (!coverart) return;
+    if (datalen) memcpy(coverart, data, datalen);
 
     /* Set coverart in thread instead */
     MUTEX_LOCK(raop_rtp->run_mutex);
+    free(raop_rtp->coverart);
     raop_rtp->coverart = coverart;
     raop_rtp->coverart_len = datalen;
     MUTEX_UNLOCK(raop_rtp->run_mutex);
@@ -851,6 +854,9 @@ raop_rtp_stop(raop_rtp_t *raop_rtp)
 
     /* Join the thread */
     THREAD_JOIN(raop_rtp->thread);
+    if (raop_rtp->callbacks.audio_stop_coverart_rendering) {
+        raop_rtp->callbacks.audio_stop_coverart_rendering(raop_rtp->callbacks.cls);
+    }
 
     if (raop_rtp->csock != -1) {
         CLOSESOCKET(raop_rtp->csock);
@@ -871,6 +877,14 @@ raop_rtp_stop(raop_rtp_t *raop_rtp)
 
     /* Mark thread as joined */
     MUTEX_LOCK(raop_rtp->run_mutex);
+    /* This RTP object can be reused after a streams-only TEARDOWN. */
+    free(raop_rtp->metadata);
+    raop_rtp->metadata = NULL;
+    raop_rtp->metadata_len = 0;
+    free(raop_rtp->coverart);
+    raop_rtp->coverart = NULL;
+    raop_rtp->coverart_len = 0;
+    raop_rtp->progress_changed = 0;
     raop_rtp->joined = 1;
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 }

@@ -17,6 +17,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <assert.h>
 #include <stdio.h>
 
@@ -24,6 +25,8 @@
 #include "llhttp/llhttp.h"
 
 #define MAX_EVENT_DATA 4096
+/* Control plane bodies include compressed photos and cover art, never video frames. */
+#define MAX_REQUEST_BODY (8U * 1024U * 1024U)
 
 struct http_request_s {
     llhttp_t parser;
@@ -41,6 +44,10 @@ struct http_request_s {
 
     char *data;
     size_t datalen;
+    size_t capacity;
+    size_t body_limit;
+    size_t header_bytes;
+    bool body_too_large;
     int complete;
 };
 
@@ -98,6 +105,7 @@ on_header_field(llhttp_t *parser, const char *at, size_t length)
 {
     http_request_t *request = parser->data;
 
+    if (parser->type == HTTP_RESPONSE && (request->header_bytes += length) > 16384) return HPE_USER;
     /* Check if our index is a value */
     if (request->headers_index % 2 == 1) {
         request->headers_index++;
@@ -144,6 +152,7 @@ static int
 on_header_value(llhttp_t *parser, const char *at, size_t length)
 {
     http_request_t *request = parser->data;
+    if (parser->type == HTTP_RESPONSE && (request->header_bytes += length) > 16384) return HPE_USER;
 
     /* Check if our index is a field */
     if (request->headers_index % 2 == 0) {
@@ -179,16 +188,34 @@ on_header_value(llhttp_t *parser, const char *at, size_t length)
 }
 
 static int
+on_headers_complete(llhttp_t *parser)
+{
+    http_request_t *request = parser->data;
+    if ((parser->flags & F_CONTENT_LENGTH) && parser->content_length > request->body_limit) {
+        request->body_too_large = true;
+        return HPE_USER;
+    }
+    return 0;
+}
+
+static int
 on_body(llhttp_t *parser, const char *at, size_t length)
 {
     http_request_t *request = parser->data;
-
-    size_t new_size = request->datalen + length + 1;
-    char *new_data = realloc(request->data, new_size);
-    if (!new_data) {
-      return HPE_USER;
+    if (length > request->body_limit - request->datalen) {
+        request->body_too_large = true;
+        return HPE_USER;
     }
-    request->data = new_data;
+    size_t needed = request->datalen + length + 1;
+    if (needed > request->capacity) {
+        size_t capacity = request->capacity ? request->capacity * 2 : needed;
+        if (capacity < needed) capacity = needed;
+        if (capacity > request->body_limit + 1) capacity = request->body_limit + 1;
+        char *new_data = realloc(request->data, capacity);
+        if (!new_data) return HPE_USER;
+        request->data = new_data;
+        request->capacity = capacity;
+    }
 
     memcpy(request->data + request->datalen, at, length);
     request->datalen += length;
@@ -221,15 +248,32 @@ http_request_init(void)
     request->parser_settings.on_version = &on_version;
     request->parser_settings.on_header_field = &on_header_field;
     request->parser_settings.on_header_value = &on_header_value;
+    request->parser_settings.on_headers_complete = &on_headers_complete;
     request->parser_settings.on_body = &on_body;
     request->parser_settings.on_message_complete = &on_message_complete;
 
     llhttp_init(&request->parser, HTTP_REQUEST, &request->parser_settings);
     request->parser.data = request;
     assert(sizeof(request->protocol) > 8);
+    request->body_limit = MAX_REQUEST_BODY;
     request->protocol[4] = '/';
     request->data = NULL;
     return request;
+}
+
+// Asset responses can contain a bounded encoded image plus its plist envelope.
+http_request_t *http_reverse_response_init(void) {
+    http_request_t *request = http_request_init();
+    if (request) {
+        request->body_limit += 16384;
+        llhttp_init(&request->parser, HTTP_RESPONSE, &request->parser_settings);
+        request->parser.data = request;
+    }
+    return request;
+}
+
+int http_reverse_status(http_request_t *request) {
+    return llhttp_get_status_code(&request->parser);
 }
 
 void
@@ -392,6 +436,12 @@ http_request_is_complete(http_request_t *request)
     return request->complete;
 }
 
+bool
+http_request_body_too_large(http_request_t *request)
+{
+    return request && request->body_too_large;
+}
+
 int
 http_request_has_error(http_request_t *request)
 {
@@ -462,7 +512,7 @@ http_request_get_header(http_request_t *request, const char *name)
     }
 
     for (int i = 0; i <= request->headers_index; i += 2) {
-        if (request->headers[i] && !strcmp(request->headers[i], name)) {
+        if (request->headers[i] && !strcasecmp(request->headers[i], name)) {
             return request->headers[i+1];
         }
     }

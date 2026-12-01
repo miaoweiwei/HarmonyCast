@@ -37,7 +37,8 @@ static const char *typename[] = {
     [CONNECTION_TYPE_RAOP]    = "RAOP",
     [CONNECTION_TYPE_AIRPLAY] = "AirPlay",
     [CONNECTION_TYPE_EVENT]   = "EVENT (reverse HTTP)",
-    [CONNECTION_TYPE_HLS]     = "HLS"
+    [CONNECTION_TYPE_HLS]     = "HLS",
+    [CONNECTION_TYPE_DIRECT_EVENT] = "classic media events"
 };
 
 struct http_connection_s {
@@ -47,6 +48,9 @@ struct http_connection_s {
     connection_type_t type;
     http_request_t *request;
     int pending_remove;
+    bool awaiting_reverse_reply;
+    char reverse_out[2048];
+    size_t reverse_sent, reverse_size;
     time_t last_active;
 };
 typedef struct http_connection_s http_connection_t;
@@ -292,6 +296,8 @@ httpd_add_connection(httpd_t *httpd, int fd, unsigned char *local, int local_len
     httpd->connections[i].connected = 1;
     httpd->connections[i].user_data = user_data;
     httpd->connections[i].pending_remove = 0;
+    httpd->connections[i].awaiting_reverse_reply = false;
+    httpd->connections[i].reverse_size = httpd->connections[i].reverse_sent = 0;
     httpd->connections[i].type = CONNECTION_TYPE_UNKNOWN;   //should not be necessary ...
     httpd->connections[i].last_active = time(NULL);
     return 0;
@@ -387,7 +393,7 @@ httpd_thread(void *arg)
     assert(httpd);
 
     while (1) {
-        fd_set rfds;
+        fd_set rfds, wfds;
         struct timeval tv;
         int nfds = 0;
         int nfds_set = 0;
@@ -406,6 +412,7 @@ httpd_thread(void *arg)
 
         /* Get the correct nfds value and set rfds */
         FD_ZERO(&rfds);
+        FD_ZERO(&wfds);
 #ifndef WIN32
         if (httpd->stop_pipe[0] >= 0) {
             FD_SET(httpd->stop_pipe[0], &rfds);
@@ -426,6 +433,7 @@ httpd_thread(void *arg)
                 }
             }
         }
+        if (httpd->callbacks.direct_poll) httpd->callbacks.direct_poll(NULL, NULL, 0);
         for (int i = 0; i < httpd->max_connections; i++) {
             int socket_fd;
             http_connection_t *connection = &httpd->connections[i];
@@ -436,7 +444,21 @@ httpd_thread(void *arg)
                 httpd_remove_connection(httpd, connection, 0);
                 continue;
             }
-            if (now - connection->last_active > timeout_limit) {
+            bool classic = connection->type == CONNECTION_TYPE_DIRECT_EVENT;
+            if (classic && !connection->awaiting_reverse_reply && !connection->reverse_size && httpd->callbacks.direct_poll) {
+                int len = httpd->callbacks.direct_poll(connection->user_data, connection->reverse_out, sizeof(connection->reverse_out));
+                if (len < 0 || len >= (int)sizeof(connection->reverse_out)) {
+                    httpd_remove_connection(httpd, connection, 0);
+                    continue;
+                }
+                if (len > 0) {
+                    connection->reverse_size = (size_t)len;
+                    connection->reverse_sent = 0;
+                    connection->last_active = now;
+                }
+            }
+            if ((!classic || connection->awaiting_reverse_reply || connection->reverse_size) &&
+                now - connection->last_active > timeout_limit) {
                 logger_log(httpd->logger, LOGGER_WARNING,
                            "httpd closing dead connection on socket %d after timeout_limit = %d seconds of inactivity",
                             connection->socket_fd, timeout_limit);
@@ -444,13 +466,14 @@ httpd_thread(void *arg)
                 continue;
             }
             socket_fd = connection->socket_fd;
+            if (connection->reverse_size) FD_SET(socket_fd, &wfds);
             FD_SET(socket_fd, &rfds);
             if (nfds <= socket_fd) {
                 nfds = socket_fd + 1;
             }
         }
 
-        nfds_set = select(nfds, &rfds, NULL, NULL, &tv);
+        nfds_set = select(nfds, &rfds, &wfds, NULL, &tv);
         if (nfds_set == 0) {
             /* Timeout happened */
             continue;
@@ -490,6 +513,32 @@ httpd_thread(void *arg)
 
             if (!connection->connected) {
                 continue;
+            }
+            if (connection->reverse_size && FD_ISSET(connection->socket_fd, &wfds)) {
+                int flags = 0;
+#ifdef MSG_NOSIGNAL
+                flags |= MSG_NOSIGNAL;
+#endif
+#ifdef MSG_DONTWAIT
+                flags |= MSG_DONTWAIT;
+#endif
+                int n = (int)send(connection->socket_fd, connection->reverse_out + connection->reverse_sent,
+                                  connection->reverse_size - connection->reverse_sent, flags);
+                if (n > 0) {
+                    connection->reverse_sent += (size_t)n;
+                    connection->last_active = time(NULL);
+                    if (connection->reverse_sent == connection->reverse_size) {
+                        connection->reverse_size = 0;
+                        connection->awaiting_reverse_reply = true;
+                    }
+                } else {
+                    int err = SOCKET_GET_ERROR();
+                    if (n == 0 || (err != SOCKET_ERRORNAME(EINTR) && err != SOCKET_ERRORNAME(EAGAIN) &&
+                                   err != SOCKET_ERRORNAME(EWOULDBLOCK))) {
+                        httpd_remove_connection(httpd, connection, err);
+                        continue;
+                    }
+                }
             }
             if (!FD_ISSET(connection->socket_fd, &rfds)) {
                 continue;
@@ -538,6 +587,28 @@ httpd_thread(void *arg)
                 connection->last_active = time(NULL);
                 recv_datalen = ret;
             }
+            if (connection->type == CONNECTION_TYPE_DIRECT_EVENT) {
+                if (!connection->awaiting_reverse_reply ||
+                    http_request_add_data(connection->request, buffer, recv_datalen) != 0) {
+                    httpd_remove_connection(httpd, connection, 0);
+                    continue;
+                }
+                if (http_request_is_complete(connection->request)) {
+                    int body_len = 0;
+                    const char *body = http_request_get_data(connection->request, &body_len);
+                    int status = http_reverse_status(connection->request);
+                    if (!httpd->callbacks.direct_reply || !httpd->callbacks.direct_reply(
+                            connection->user_data, status, body, body_len)) {
+                        httpd_remove_connection(httpd, connection, 0);
+                        continue;
+                    }
+                    connection->awaiting_reverse_reply = false;
+                    http_request_destroy(connection->request);
+                    connection->request = http_reverse_response_init();
+                    if (!connection->request) httpd_remove_connection(httpd, connection, 0);
+                }
+                continue;
+            }
             if (connection->type == CONNECTION_TYPE_EVENT) {
             /* Parse PTTH HTTP response / EVENT message from data read from connection */
                 ret = http_request_add_event_data(connection->request, buffer, (size_t) recv_datalen);
@@ -575,6 +646,15 @@ httpd_thread(void *arg)
             }
             /* Parse HTTP request from data read from connection */	    
             ret = http_request_add_data(connection->request, buffer, (size_t) recv_datalen);
+            if (http_request_body_too_large(connection->request)) {
+                const char *protocol = http_request_get_protocol(connection->request);
+                const char *reply = protocol && !strncmp(protocol, "RTSP", 4)
+                    ? "RTSP/1.0 413 Content Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    : "HTTP/1.1 413 Content Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                send(connection->socket_fd, reply, strlen(reply), 0);
+                httpd_remove_connection(httpd, connection, 0);
+                continue;
+            }
             if (http_request_has_error(connection->request)) {
                 char *data = utils_data_to_text((const char *) buffer, recv_datalen);
                 logger_log(httpd->logger, LOGGER_ERR, "httpd error in parsing: %s\n%s\n%s",
@@ -620,7 +700,12 @@ httpd_thread(void *arg)
                         written += ret;
                     }
 
-                    if (is_upgrade_response){
+                    if (is_upgrade_response && connection->type == CONNECTION_TYPE_DIRECT_EVENT) {
+                        http_request_destroy(connection->request);
+                        connection->request = http_reverse_response_init();
+                        if (written != datalen || !connection->request)
+                            http_response_set_disconnect(response, 1);
+                    } else if (is_upgrade_response) {
                         if (http_request_upgrade_data(connection->request) == 0) {
                             http_request_set_reverse(connection->request);
                             connection->type = CONNECTION_TYPE_EVENT;
@@ -641,7 +726,7 @@ httpd_thread(void *arg)
                 }
 
 		// destroy the request unless the connection is CONNECTION_TYPE_EVENT, in which case it persists until the connection ends
-                if (connection->type != CONNECTION_TYPE_EVENT) {
+                if (connection->type != CONNECTION_TYPE_EVENT && connection->type != CONNECTION_TYPE_DIRECT_EVENT) {
                     http_request_destroy(connection->request);
                     connection->request = NULL;
                 }

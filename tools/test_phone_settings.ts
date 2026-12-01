@@ -44,6 +44,7 @@ function phone() {
     connections: 0, pendingPairing: false, clearOK: true, clears: [] as string[],
     surfaces: [] as (string | number)[], surfaceOK: true, audio: [] as boolean[],
     callbacks: {} as PhoneCallbacks,
+    getMediaSnapshot: (_revision: number, _image: number): unknown => undefined,
     running: false, isRunning() { return this.running; },
     start(config: typeof starts[number]) { this.running = true; starts.push(config); return 0; },
     stops: 0, stop() { this.stops++; this.running = false; this.connections = 0; this.pendingPairing = false; }, stopIfIdle() { return this.connections === 0 && !this.pendingPairing; },
@@ -577,4 +578,76 @@ test('restarting for a confirmed resolution change still allows automatic recept
   p.window.show(true);
   assert.equal(p.starts.length, 3);
   assert.equal(second.receiverPhase, 'WAITING');
+});
+
+test('a direct photo or audio item can own the screen without a mirrored video connection; mirror takes it back promptly', async () => {
+  const p = phone();
+  const page = p.make();
+  await page.initAndStart();
+  let item = { revision: 2, kind: 'music', imageId: 0, title: '曲名', artist: '歌手', album: '专辑',
+    positionMs: 12500, durationMs: 65000 };
+  const requests: number[][] = [];
+  p.native.getMediaSnapshot = (revision: number, imageId: number) => {
+    requests.push([revision, imageId]); return revision === item.revision ? undefined : item;
+  };
+  p.tick();
+  assert.equal(page.mediaKind, 'music'); assert.equal(page.uiVisible, false);
+  assert.equal(page.mediaTitle, '曲名'); assert.equal(page.mediaPositionMs, 12500);
+  page.setPanelVisible(true); p.tick(); assert.equal(page.uiVisible, true);
+  p.native.connections = 1;
+  page.syncSession(true);
+  assert.equal(page.mediaKind, ''); assert.equal(page.receiverPhase, 'MIRRORING');
+  assert.equal(page.mediaTitle, '');
+  item = { ...item,kind:'',revision:3,title:'' };
+  page.syncSession(false); p.tick();
+  assert.equal(page.mediaKind, ''); assert.equal(page.uiVisible, true);
+  assert.ok(requests.length >= 2);
+});
+
+test('a stale photo decode after a replacement or backgrounding is released without reaching the screen', async () => {
+  const p = phone();
+  const page = p.make();
+  await page.initAndStart();
+  let revision = 1;
+  const gates = new Map<number, ReturnType<typeof Promise.withResolvers<object>>>();
+  const requests: number[][] = [];
+  p.native.getMediaSnapshot = (known: number, knownImage: number) => {
+    requests.push([known, knownImage]);
+    if (known === revision) return undefined;
+    return {revision,kind:'photo',imageId:revision,imageData:new Uint8Array([revision]).buffer,
+      title:'',artist:'',album:'',positionMs:-1,durationMs:-1};
+  };
+  page.decodeMediaImage = (bytes: ArrayBuffer) => {
+    const gate = Promise.withResolvers<object>();
+    gates.set(new Uint8Array(bytes)[0], gate); return gate.promise;
+  };
+  let releases = 0;
+  const pixel = { async release() { releases++; } };
+  p.tick(); revision++; p.tick(); p.tick();
+  assert.equal(page.mediaKind,'photo'); assert.equal(gates.size,1);
+  gates.get(1)!.resolve(pixel); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(releases,1); assert.equal(page.mediaImage,undefined);
+  gates.get(2)!.resolve(pixel); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(page.mediaImage,pixel); assert.deepEqual(requests.at(-1),[2,2]);
+  revision++; p.tick(); p.window.show(false);
+  gates.get(3)!.resolve(pixel); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(page.mediaImage,undefined); assert.equal(page.mediaKind,''); assert.equal(releases,3);
+});
+
+test('an unsupported photo leaves a visible failure state until another image arrives', async () => {
+  const p = phone();
+  const page = p.make();
+  await page.initAndStart();
+  let revision = 1;
+  p.native.getMediaSnapshot = () => ({ revision, kind: 'photo', imageId: revision,
+    imageData: new Uint8Array([revision]).buffer, title: '', artist: '', album: '', positionMs: -1, durationMs: -1 });
+  page.decodeMediaImage = async () => { throw new Error('image decode'); };
+  p.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(page.mediaImageError, true);
+  revision++;
+  page.decodeMediaImage = async () => ({ async release() {} });
+  p.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(page.mediaImageError, false);
 });

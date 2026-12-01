@@ -3,9 +3,12 @@
 Requires a GNU-compatible linker, C/C++ compilers and host OpenSSL headers
 and libcrypto. Run with python3 tools/test_receiver_loopback.py.
 """
+import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from email.parser import BytesHeaderParser
+from http.client import HTTPConnection
 import math
 import os
 from pathlib import Path
@@ -31,9 +34,9 @@ def build(folder):
     # Use the same protocol and plist source lists as the device build.
     sources = [ux / path for path in re.findall(r'\$\{UX\}/([^\s)]+\.c)\b', cmake)]
     sources += [plist / path for path in re.findall(r'\$\{PLIST\}/([^\s)]+\.c)\b', cmake)]
-    sources += [CPP / name for name in ('cast_server.cpp', 'host_ohos.c', 'dnssd_ohos.c', 'airplay_events.cpp')]
+    sources += [CPP / name for name in ('cast_server.cpp', 'media_snapshot.cpp', 'direct_video.cpp', 'direct_media.cpp', 'slideshow.cpp', 'host_ohos.c', 'dnssd_ohos.c', 'airplay_events.cpp')]
     sources += [ROOT / 'compat/vision5/receiver.cpp', ROOT / 'tools/receiver_loopback_platform.c',
-                ROOT / 'tools/receiver_loopback_main.cpp']
+                ROOT / 'tools/receiver_loopback_main.cpp', ROOT / 'tools/test_direct_video.cpp']
     include = [CPP, ux, ux / 'playfair', ux / 'fairplay_v2', ux / 'llhttp', plist / 'include', plist / 'src']
     flags = ['-DSTANDALONE', '-DTARGET_POSIX', '-D_LINUX', '-DNOHOLD', '-DPLIST_230',
              '-D_GNU_SOURCE', '-D_FILE_OFFSET_BITS=64', '-DOPENSSL_API_COMPAT=0x10101000L',
@@ -42,6 +45,9 @@ def build(folder):
 
     def compile_source(source):
         obj = folder / (source.name + '.o')
+        if source == ux / 'raop.c':
+            # The music fixture includes raop.c to exercise the private RTSP handlers.
+            source = ROOT / 'tools/test_music_transport.c'
         compiler = [cxx, '-std=c++17'] if source.suffix == '.cpp' else [cc, '-std=gnu11']
         extra = ['-DHAVE_CONFIG_H'] if plist in source.parents else []
         if source.name == 'receiver.cpp':
@@ -55,7 +61,7 @@ def build(folder):
         objects = list(pool.map(compile_source, sources))
     executable = folder / 'receiver'
     subprocess.run([cxx, *objects, '-pthread', '-lcrypto', '-lm', '-Wl,--wrap=socket',
-                    '-Wl,--wrap=bind', '-Wl,--wrap=connect', '-o', executable], check=True)
+                    '-Wl,--wrap=bind', '-Wl,--wrap=send', '-Wl,--wrap=connect', '-o', executable], check=True)
     return executable
 
 
@@ -140,15 +146,79 @@ def check_info(sock, stream, sequence, name, width, height, fps):
     assert headers['Content-Type'] == 'application/x-apple-binary-plist'
     info = plistlib.loads(read_exact(stream, int(headers['Content-Length'])), fmt=plistlib.FMT_BINARY)
     assert info['name'] == name and info['deviceID'].upper() == DEVICE_ID
+    status, xml = media_request(sock.getpeername()[1], 'GET', '/server-info')
+    assert status == 200
+    features = info['features']
+    assert plistlib.loads(xml)['features'] == features
+    for bit in (0, 1, 5, 7, 9):  # Direct movie, photo, Classic slideshow, mirroring, audio.
+        assert features & (1 << bit), (bit, features)
+    for bit in (2, 4):  # Protected movies and reverse-HLS playlists.
+        assert not features & (1 << bit), (bit, features)
     display, = info['displays']
     assert (display['width'], display['height']) == (width, height), display
     assert (display['widthPixels'], display['heightPixels']) == (width, height), display
     assert display['maxFPS'] == fps and math.isclose(display['refreshRate'], 1 / fps), display
 
 
+# Complete 1x1 PNG, including the compressed pixel and IEND.
+PNG = bytes.fromhex('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de'
+                    '0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082')
+
+JPEG = base64.b64decode(
+    '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwc'
+    'KDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIy'
+    'MjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAADAAQDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEA'
+    'AAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAABv/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhED'
+    'EQA/AIABUHP/2Q==')
+
+
+def media_request(port, method, route, body=b'', **headers):
+    peer = HTTPConnection(LOOPBACK, port, timeout=3)
+    try:
+        peer.request(method, route, body, headers={'X-Apple-Session-ID': 'flowcast-test', **headers})
+        reply = peer.getresponse()
+        return reply.status, reply.read()
+    finally:
+        peer.close()
+
+
+def check_direct_media(port, phone_command):
+    # Each call opens a new TCP connection, as independent HTTP requests from a sender can.
+    asset = {'X-Apple-AssetKey': 'first', 'Content-Type': 'image/png'}
+    assert media_request(port, 'PUT', '/photo', PNG, **asset, **{'x-apple-assetaction':'cacheOnly'})[0] == 200
+    assert phone_command(b'p') == 0
+    assert media_request(port, 'PUT', '/photo', **asset, **{'X-Apple-AssetAction':'displayCached'})[0] == 200
+    assert phone_command(b'p') == 1
+    assert phone_command(b'i') == 0  # A displayed photo survives a standby settings change.
+    assert media_request(port, 'POST', '/stop')[0] == 200
+    assert phone_command(b'p') == 0
+    assert media_request(port, 'PUT', '/photo', **asset, **{'X-Apple-AssetAction':'displayCached'})[0] == 412
+    assert media_request(port, 'PUT', '/photo', PNG, **asset)[0] == 200
+    assert phone_command(b'p') == 1
+    assert media_request(port, 'POST', '/stop')[0] == 200
+    assert media_request(port, 'PUT', '/photo', JPEG, **{'Content-Type': 'image/jpeg'})[0] == 200
+    assert phone_command(b'p') == 4
+    assert media_request(port, 'PUT', '/photo', JPEG[:-2])[0] == 415
+    assert phone_command(b'p') == 4  # Incomplete replacement leaves the current photo displayed.
+    assert media_request(port, 'POST', '/stop')[0] == 200
+    address = 'http://127.0.0.1:53123/movie.mp4'
+    body = plistlib.dumps({'Content-Location': address, 'Start-Position': 0.25}, fmt=plistlib.FMT_BINARY)
+    assert media_request(port, 'POST', '/play', body, **{'Content-Type':'application/x-apple-binary-plist'})[0] == 200
+    assert phone_command(b'v') == 1
+    code, body = media_request(port, 'GET', '/playback-info')
+    assert code == 200 and plistlib.loads(body)['position'] == 7.5
+    assert media_request(port, 'POST', '/rate?value=0')[0] == 200
+    assert media_request(port, 'POST', '/scrub?position=12')[0] == 200
+    assert media_request(port, 'POST', '/stop')[0] == 200
+    assert phone_command(b'v') == 0
+
+
 def exercise(executable, folder, name, fps, mode):
     with receiver(executable, folder, name, 1920, 1080, fps, mode) as (bridge, port):
         assert bridge.stats() == (1, 0)
+        if mode:
+            assert media_request(port, 'PUT', '/photo', PNG)[0] == 470
+            assert media_request(port, 'POST', '/reverse', Connection='Upgrade', Upgrade='PTTH/1.0')[0] == 470
         with socket.create_connection((LOOPBACK, port), timeout=5) as peer, peer.makefile('rb') as stream:
             check_info(peer, stream, 1, name, 1920, 1080, fps)
             assert bridge.stats() == (0, 1 if mode == 0 else 0)
@@ -169,22 +239,35 @@ def exercise(executable, folder, name, fps, mode):
             pass
 
 
-def exercise_phone(executable, folder):
+def exercise_phone(executable, folder, replay_mp4=False):
     process = subprocess.Popen([executable, '--phone', folder / 'phone.pem'],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
-    def command(code):
+    def reply(code):
         process.stdin.write(code)
         process.stdin.flush()
         if not select.select([process.stdout], [], [], 5)[0]:
             raise AssertionError('phone receiver lifecycle operation timed out')
-        return int(process.stdout.readline())
+        return process.stdout.readline().strip()
+
+    def command(code):
+        return int(reply(code))
 
     try:
         stop_times = []
         open_fds = []
         for _ in range(2):
             port = command(b's')
+            check_direct_media(port, command)
+            if not stop_times:
+                from test_slideshow_loopback import check_slideshows
+                check_slideshows(port, command)
+            from test_classic_reverse import check_reverse
+            check_reverse(port, command, media_request, PNG)
+            if replay_mp4:
+                from test_direct_media_replay import replay_movie
+                replay_movie(port, folder, lambda: reply(b'u').decode())
+                replay_mp4 = False
             with socket.create_connection((LOOPBACK, port), timeout=5) as peer, peer.makefile('rb') as stream:
                 check_info(peer, stream, 1, 'Loopback Phone', 1920, 1080, 60)
                 start = time.monotonic()
@@ -213,12 +296,19 @@ def exercise_phone(executable, folder):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--replay-mp4', action='store_true', help='decode a real sender-hosted MP4 with host FFmpeg')
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='flowcast-loopback-') as temp:
         folder = Path(temp)
         executable = build(folder)
+        subprocess.run([executable, '--direct-video'], check=True, timeout=10)
+        subprocess.run([executable, '--music-transport'], check=True, timeout=10)
         exercise(executable, folder, 'Loopback TV', 30, 1)
         exercise(executable, folder, 'Renamed TV', 60, 0)
-        exercise_phone(executable, folder)
+        from test_tv_media_bridge import exercise_tv_media
+        exercise_tv_media(executable, folder)
+        exercise_phone(executable, folder, args.replay_mp4)
     print('Vision 5 loopback passed: paired preflight, busy/idle stop, relaunch and 1080p/4K display offers.')
     print('Phone loopback passed: stopped active TCP senders and reconnected in the same process.')
 

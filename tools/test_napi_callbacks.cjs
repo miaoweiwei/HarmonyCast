@@ -104,6 +104,29 @@ function checkStopReleasesSurface() {
 }
 
 async function main() {
+  addon.seedMedia(false);
+  const photo=addon.getMediaSnapshot(0, 0);
+  assert.equal(photo.kind,'photo');
+  assert.ok(photo.imageId>0 && photo.imageData instanceof ArrayBuffer);
+  const encoded = Buffer.from(photo.imageData);
+  assert.deepEqual(encoded.subarray(0,8),Buffer.from([137,80,78,71,13,10,26,10]));
+  const dataChunk = encoded.indexOf(Buffer.from('IDAT'));
+  assert.ok(dataChunk > 0, 'missing PNG image data');
+  const bytes = encoded.readUInt32BE(dataChunk - 4);
+  assert.deepEqual(require('node:zlib').inflateSync(encoded.subarray(dataChunk+4,dataChunk+4+bytes)),
+    Buffer.from([0,40,120,255]), 'the copied PNG must decompress to the original RGB pixel');
+  assert.equal(addon.getMediaSnapshot(photo.revision,photo.imageId),undefined);
+  assert.equal(addon.getMediaSnapshot(0,photo.imageId).imageData,undefined);
+  addon.seedMedia(true);
+  const video=addon.getMediaSnapshot(photo.revision,photo.imageId);
+  assert.equal(video.kind,'video'); assert.equal(video.video.startFraction,0.25);
+  addon.reportMediaVideo(video.video.id,12,40,1,true);
+  assert.equal(addon.observedPosition(),12);
+  addon.reportMediaVideo(video.video.id+1,32,40,1,true);
+  assert.equal(addon.observedPosition(),12);
+  addon.finishMediaVideo(video.video.id);
+  assert.equal(addon.getMediaSnapshot(video.revision,0).kind,'');
+  console.log('PASS: native media snapshots transfer fresh image bytes only, and use ID-scoped direct player feedback');
   checkSurface();
   checkStopReleasesSurface();
   await checkMemory(false);

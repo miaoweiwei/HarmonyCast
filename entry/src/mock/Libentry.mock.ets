@@ -33,6 +33,9 @@ const NativeMock: Record<string, Object> = {
       (id.length < 20 || id <= '18446744073709551615');
   },
   'setCallbacks': (value: CastCallbacks): boolean => { callbacks = value; return true; },
+  'getMediaSnapshot': (_revision: number, _image: number): undefined => undefined,
+  'reportMediaVideo': (_id: number, _position: number, _duration: number, _rate: number, _ready: boolean): void => {},
+  'finishMediaVideo': (_id: number): void => {},
   'getServiceName': (): string => 'HarmonyCast（预览模拟）',
   'getDiscovery': (): DiscoverySnapshot => ({ state: 1, advertisedName: '' }),
   'getPairingPin': (): string => '',

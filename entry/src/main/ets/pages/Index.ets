@@ -8,6 +8,8 @@ import { BusinessError, deviceInfo, systemDateTime } from "@kit.BasicServicesKit
 import { cryptoFramework } from "@kit.CryptoArchitectureKit";
 import { hilog } from "@kit.PerformanceAnalysisKit";
 import { display, window } from "@kit.ArkUI";
+import { image } from "@kit.ImageKit";
+import { DirectMediaVideo } from "../components/DirectMediaVideo";
 import { VideoViewport } from "../components/VideoViewport";
 import { preferences } from "@kit.ArkData";
 import libentry from "libentry.so";
@@ -111,6 +113,21 @@ struct Index {
   @State statusText: string = "就绪";
   @State serviceName: string = "";
   @State discoveryState: number = 0;
+  @State mediaKind: string = "";
+  @State mediaTitle: string = "";
+  @State mediaArtist: string = "";
+  @State mediaAlbum: string = "";
+  @State mediaPositionMs: number = -1;
+  @State mediaDurationMs: number = -1;
+  @State mediaImageError: boolean = false;
+  @State mediaImage: image.PixelMap | undefined = undefined;
+  @State mediaVideo: libentry.DirectVideoCommand = { id: 0, url: "", rate: 0,
+    seekRevision: 0, seekSeconds: 0, startFraction: 0 };
+  private mediaRevision: number = 0;
+  private mediaImageId: number = 0;
+  private imageGeneration: number = 0;
+  private pendingImage: ArrayBuffer | undefined = undefined;
+  private decodingImage: boolean = false;
   @State frameCount: number = 0;
   @State decodedCount: number = 0;
   @State lastWidth: number = 0;
@@ -257,6 +274,7 @@ struct Index {
     this.removeAvailabilityListener?.();
     this.removeAvailabilityListener = null;
     this.releaseCallbacks();
+    this.clearMediaPresentation();
     this.pageOpen = false;
     this.receiverWindow = null;
     this.pageGeneration++;
@@ -462,12 +480,13 @@ struct Index {
     const next = sessionPhase(this.receiverPhase, this.connCount, mirroring);
     if (next !== this.receiverPhase) {
       this.receiverPhase = next;
-      receiverRuntime.lifecycle.setActive(next === "MIRRORING");
+      if (next === "MIRRORING") this.clearMediaPresentation();
+      receiverRuntime.lifecycle.setActive(next === "MIRRORING" || this.mediaKind !== "");
       if (!this.uiVisible && next !== "MIRRORING") {
         this.settingsVisible = false;
         this.diagnosticsVisible = false;
       }
-      this.uiVisible = panelVisible(false, next);
+      this.uiVisible = this.mediaKind === "" && panelVisible(false, next);
     }
     if (next === "WAITING") {
       this.clientName = "";
@@ -480,6 +499,9 @@ struct Index {
   }
 
   private sessionStatus(): string {
+    if (this.mediaKind === "video") return "正在接收视频";
+    if (this.mediaKind === "photo") return "正在展示照片";
+    if (this.mediaKind === "music") return "正在接收音乐";
     if (this.receiverPhase === "WAITING") return discoveryStatus(this.discoveryState);
     if (this.receiverPhase === "MIRRORING") return "正在投屏";
     if (this.receiverPhase === "CONNECTED") return this.clientName ? "已连接：" + this.clientName : "正在连接";
@@ -487,7 +509,7 @@ struct Index {
   }
 
   private setPanelVisible(requested: boolean): void {
-    this.uiVisible = panelVisible(requested, this.receiverPhase);
+    this.uiVisible = this.mediaKind !== "" ? requested : panelVisible(requested, this.receiverPhase);
   }
 
   private createReceiverMac(): string {
@@ -616,6 +638,7 @@ struct Index {
 
   private resetStopped(reason: string): void {
     this.receiverGeneration++;
+    this.clearMediaPresentation();
     this.displayRestartPending = false;
     this.namePending = false;
     this.receiverPhase = "STOPPED";
@@ -802,6 +825,7 @@ struct Index {
       if ((this.displayRestartPending || this.namePending) && stats.connections === 0 && this.restartIfIdle()) return;
       if (this.receiverPhase !== "STOPPED") {
         this.refreshDiscovery();
+        this.refreshMedia();
       }
       this.pairingPin = this.pinMode !== 0 && this.receiverPhase !== "STOPPED" ? libentry.getPairingPin() : "";
       diagnostics.sample(stats, systemDateTime.getUptime(systemDateTime.TimeType.STARTUP));
@@ -828,6 +852,96 @@ struct Index {
       this.lastHeight = stats.height;
       this.refreshDiagnostics();
     }, 500);
+  }
+
+  private clearMediaImage(): void {
+    this.imageGeneration++;
+    this.pendingImage = undefined;
+    this.mediaImageError = false;
+    this.mediaImageId = 0;
+    const previous = this.mediaImage;
+    this.mediaImage = undefined;
+    if (previous) previous.release().catch(() => {});
+  }
+
+  private clearMediaPresentation(): void {
+    this.clearMediaImage();
+    this.mediaRevision = 0;
+    this.mediaKind = "";
+    this.mediaTitle = this.mediaArtist = this.mediaAlbum = "";
+    this.mediaPositionMs = this.mediaDurationMs = -1;
+    if (this.mediaVideo.id !== 0) this.mediaVideo = { id: 0, url: "", rate: 0,
+      seekRevision: 0, seekSeconds: 0, startFraction: 0 };
+  }
+
+  private async decodeMediaImage(bytes: ArrayBuffer): Promise<image.PixelMap> {
+    const source = image.createImageSource(bytes);
+    try {
+      const size = (await source.getImageInfo()).size;
+      if (size.width <= 0 || size.height <= 0 || size.width * size.height > 16777216) {
+        throw new Error("图片尺寸超出范围");
+      }
+      const scale = Math.min(1, 3840 / Math.max(size.width, size.height));
+      return await source.createPixelMap({ desiredSize: { width: Math.max(1, Math.round(size.width * scale)),
+        height: Math.max(1, Math.round(size.height * scale)) } });
+    } finally { await source.release().catch(() => {}); }
+  }
+
+  // Decode one image at a time and keep only the latest waiting payload.
+  private async decodePendingImage(): Promise<void> {
+    if (this.decodingImage) return;
+    this.decodingImage = true;
+    try {
+      while (this.pendingImage !== undefined) {
+        const data = this.pendingImage;
+        this.pendingImage = undefined;
+        const generation = this.imageGeneration;
+        try {
+          const pixel = await this.decodeMediaImage(data);
+          if (generation === this.imageGeneration && this.ownsReceiverWindow()) this.mediaImage = pixel;
+          else await pixel.release();
+        } catch (_) {
+          if (generation === this.imageGeneration && this.ownsReceiverWindow()) {
+            this.mediaImageError = true;
+            this.pushLog("媒体图片解码失败");
+          }
+        }
+      }
+    } finally { this.decodingImage = false; }
+  }
+
+  private refreshMedia(): void {
+    if (this.receiverPhase === "MIRRORING") return;
+    const item = libentry.getMediaSnapshot(this.mediaRevision, this.mediaImageId);
+    if (item === undefined) return;
+    this.mediaRevision = item.revision;
+    if (item.imageId !== this.mediaImageId) {
+      this.clearMediaImage();
+      this.mediaImageId = item.imageId;
+      if (item.imageData !== undefined) {
+        this.pendingImage = item.imageData;
+        this.decodePendingImage();
+      }
+    }
+    if (item.kind !== this.mediaKind) {
+      this.mediaKind = item.kind;
+      this.uiVisible = item.kind === "";
+      receiverRuntime.lifecycle.setActive(item.kind !== "");
+    }
+    this.mediaTitle = item.title;
+    this.mediaArtist = item.artist;
+    this.mediaAlbum = item.album;
+    this.mediaPositionMs = item.positionMs;
+    this.mediaDurationMs = item.durationMs;
+    if (item.video !== undefined) this.mediaVideo = item.video;
+    else if (this.mediaVideo.id !== 0) this.mediaVideo = { id: 0, url: "", rate: 0,
+      seekRevision: 0, seekSeconds: 0, startFraction: 0 };
+  }
+
+  private musicTime(ms: number): string {
+    if (ms < 0) return "–";
+    const sec = Math.floor(ms / 1000);
+    return Math.floor(sec / 60) + ":" + (sec % 60).toString().padStart(2, "0");
   }
 
   private refreshDiagnostics(): void {
@@ -995,7 +1109,7 @@ struct Index {
           .onClick(() => this.selectFillScreen(true))
         Button("隐藏面板")
           .fontSize(13)
-          .enabled(this.receiverPhase === "MIRRORING")
+          .enabled(this.receiverPhase === "MIRRORING" || this.mediaKind !== "")
           .onClick(() => this.setPanelVisible(false))
       }
       .width("100%")
@@ -1033,6 +1147,35 @@ struct Index {
           .height("100%")
           .backgroundColor(Color.Black)
           .onLoad(() => this.bindSurface())
+      }
+
+      if (this.mediaKind === "video" && this.mediaVideo.id > 0) {
+        // Recreate the platform player even if two requests carry the same URL.
+        ForEach([this.mediaVideo.id], (_id: number) => {
+          DirectMediaVideo({ command: this.mediaVideo, muted: !this.audioEnabled, fill: this.fillScreen })
+        }, (id: number) => id.toString())
+      } else if (this.mediaKind === "photo") {
+        Stack() {
+          if (this.mediaImage) {
+            Image(this.mediaImage).width("100%").height("100%")
+              .objectFit(this.fillScreen ? ImageFit.Cover : ImageFit.Contain)
+          } else if (this.mediaImageError) {
+            Text("系统无法显示这张照片").fontSize(16).fontColor(Color.White)
+          }
+        }.width("100%").height("100%").backgroundColor(Color.Black)
+      } else if (this.mediaKind === "music") {
+        Column({ space: 8 }) {
+          if (this.mediaImage) {
+            Image(this.mediaImage).width("36%").height("42%").objectFit(ImageFit.Contain)
+          }
+          Text(this.mediaTitle || "正在播放音乐").fontSize(24).fontColor(Color.White).maxLines(2)
+          if (this.mediaArtist) { Text(this.mediaArtist).fontSize(18).fontColor("#EEEEEE").maxLines(2) }
+          if (this.mediaAlbum) { Text(this.mediaAlbum).fontSize(15).fontColor("#BBBBBB").maxLines(2) }
+          if (this.mediaPositionMs >= 0 || this.mediaDurationMs >= 0) {
+            Text(this.musicTime(this.mediaPositionMs) + " / " + this.musicTime(this.mediaDurationMs))
+              .fontSize(14).fontColor("#CCCCCC")
+          }
+        }.width("100%").height("100%").padding(16).justifyContent(FlexAlign.Center).backgroundColor(Color.Black)
       }
 
       if (this.uiVisible) {

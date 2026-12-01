@@ -26,7 +26,8 @@ typedef enum connectype_type_e {
     CONNECTION_TYPE_RAOP,
     CONNECTION_TYPE_AIRPLAY,
     CONNECTION_TYPE_EVENT,
-    CONNECTION_TYPE_HLS
+    CONNECTION_TYPE_HLS,
+    CONNECTION_TYPE_DIRECT_EVENT
 } connection_type_t;
 
 struct httpd_callbacks_s {
@@ -34,6 +35,8 @@ struct httpd_callbacks_s {
     void* (*conn_init)(void *opaque, unsigned char *local, int locallen, unsigned char *remote,
                        int remotelen, unsigned int zone_id);
     void  (*conn_request)(void *ptr, http_request_t *request, http_response_t **response);
+    int (*direct_poll)(void *connection, char *out, size_t capacity);
+    bool (*direct_reply)(void *connection, int status, const void *body, size_t length);
     void  (*conn_destroy)(void *ptr);
 };
 typedef struct httpd_callbacks_s httpd_callbacks_t;

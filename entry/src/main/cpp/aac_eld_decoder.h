@@ -26,9 +26,15 @@
 extern "C" {
 #endif
 
+/* Raw AAC access units. ct=4 is AAC-LC, ct=8 is AAC-ELD. */
+void *aac_raw_decoder_create(int ct, int sample_rate, int channels, int frame_samples);
+int aac_raw_decoder_decode(void *handle, const uint8_t *data, size_t len,
+                           int16_t *out_pcm, int out_samples_per_channel);
+void aac_raw_decoder_destroy(void *handle);
+
 /* Creates an ELD decoder for one stream. frame_samples is the ELD frame
  * length in samples per channel (480 for the 44.1 kHz mirroring profile).
- * Returns 0 on success, negative on failure. */
+ * Returns the decoder handle on success or NULL on failure. */
 void *aac_eld_decoder_create(int sample_rate, int channels, int frame_samples);
 
 void aac_eld_decoder_destroy(void *handle);

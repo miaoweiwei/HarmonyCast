@@ -9,7 +9,7 @@
  */
 
 /*
- * AAC-ELD decoder wrapper around FDK-AAC.
+ * Raw AAC-LC music and AAC-ELD mirroring decoder using FDK-AAC.
  *
  * AirPlay screen mirroring sends its audio as ct = 8, i.e. ER AAC ELD (AOT 39)
  * raw access units at 44.1 kHz stereo with 480 samples per frame. HarmonyOS
@@ -38,8 +38,18 @@ typedef struct {
     HANDLE_AACDECODER dec;
     int sample_rate;
     int channels;
-    int frame_samples;
-} aac_eld_t;
+} raw_aac_t;
+
+static int frequency_index(int sample_rate) {
+    static const int kRates[13] = {96000, 88200, 64000, 48000, 44100, 32000, 24000,
+                                   22050, 16000, 12000, 11025, 8000, 7350};
+    for (int i = 0; i < 13; i++) {
+        if (kRates[i] == sample_rate) {
+            return i;
+        }
+    }
+    return -1;
+}
 
 /* Builds the ELD AudioSpecificConfig for a raw-access-unit stream:
  *   audioObjectType 39 (escaped as 31 + 6 bits),
@@ -47,17 +57,7 @@ typedef struct {
  *   frameLengthFlag (1 = 480 samples), 3 resilience flags, ldSbrPresentFlag.
  * 44.1 kHz stereo with 480-sample frames gives F8 E8 50 00; the trailing 0x00 carries the ELDEXT_TERM nibble that
  * FDK requires (a 3-byte ASC fails ConfigRaw with AAC_DEC_UNKNOWN 0x0005). */
-static int build_eld_asc(unsigned char *asc, int sample_rate, int channels, int frame_samples) {
-    static const int kRates[13] = {96000, 88200, 64000, 48000, 44100, 32000, 24000,
-                                   22050, 16000, 12000, 11025, 8000, 7350};
-    int sfi = -1;
-    for (int i = 0; i < 13; i++) {
-        if (kRates[i] == sample_rate) {
-            sfi = i;
-            break;
-        }
-    }
-    if (sfi < 0) return -1;
+static int build_eld_asc(unsigned char *asc, int sfi, int channels, int frame_samples) {
     unsigned long long acc = 0;
     int n = 0;
     acc = (acc << 5) | 31u;            /* AOT escape */
@@ -87,26 +87,26 @@ static int build_eld_asc(unsigned char *asc, int sample_rate, int channels, int 
     return bytes;
 }
 
-void *aac_eld_decoder_create(int sample_rate, int channels, int frame_samples) {
-    if (sample_rate <= 0) sample_rate = 44100;
-    if (channels <= 0) channels = 2;
-    if (frame_samples <= 0) frame_samples = 480;
-
-    aac_eld_t *d = (aac_eld_t *) calloc(1, sizeof(aac_eld_t));
-    if (d == NULL) return NULL;
-
+void *aac_raw_decoder_create(int ct, int sample_rate, int channels, int frame_samples) {
+    int sfi = frequency_index(sample_rate);
+    if (sfi < 0 || channels < 1 || channels > 2) return NULL;
     unsigned char asc[8];
-    int asc_len = build_eld_asc(asc, sample_rate, channels, frame_samples);
-    if (asc_len <= 0) {
-        free(d);
+    unsigned int asc_len;
+    if (ct == 4) {
+        /* AAC-LC (AOT 2), indexed rate, mono/stereo, default 1024-sample frames. */
+        asc[0] = (unsigned char) (0x10 | (sfi >> 1));
+        asc[1] = (unsigned char) (((sfi & 1) << 7) | (channels << 3));
+        asc_len = 2;
+    } else if (ct == 8) {
+        asc_len = build_eld_asc(asc, sfi, channels, frame_samples);
+    } else {
         return NULL;
     }
-
-    OH_LOG_Print(LOG_APP, LOG_INFO, LOG_DOMAIN, LOG_TAG, "eld create sr=%{public}d ch=%{public}d fs=%{public}d asc_len=%{public}d asc=%{public}02x %{public}02x %{public}02x",
-                 sample_rate, channels, frame_samples, asc_len, asc[0], asc[1], asc[2]);
+    raw_aac_t *d = (raw_aac_t *) calloc(1, sizeof(raw_aac_t));
+    if (d == NULL) return NULL;
 
     d->dec = aacDecoder_Open(TT_MP4_RAW, 1);
-    OH_LOG_Print(LOG_APP, LOG_INFO, LOG_DOMAIN, LOG_TAG, "eld open=%{public}d", d->dec != NULL);
+    OH_LOG_Print(LOG_APP, LOG_INFO, LOG_DOMAIN, LOG_TAG, "AAC open=%{public}d", d->dec != NULL);
     if (d->dec == NULL) {
         free(d);
         return NULL;
@@ -117,7 +117,7 @@ void *aac_eld_decoder_create(int sample_rate, int channels, int frame_samples) {
     conf[0] = asc;
     conf_len[0] = (UINT) asc_len;
     AAC_DECODER_ERROR cfg_err = aacDecoder_ConfigRaw(d->dec, conf, conf_len);
-    OH_LOG_Print(LOG_APP, LOG_INFO, LOG_DOMAIN, LOG_TAG, "eld config rc=%{public}d", (int) cfg_err);
+    OH_LOG_Print(LOG_APP, LOG_INFO, LOG_DOMAIN, LOG_TAG, "AAC ct=%{public}d config rc=%{public}d", ct, (int) cfg_err);
     if (cfg_err != AAC_DEC_OK) {
         aacDecoder_Close(d->dec);
         free(d);
@@ -130,26 +130,25 @@ void *aac_eld_decoder_create(int sample_rate, int channels, int frame_samples) {
 
     d->sample_rate = sample_rate;
     d->channels = channels;
-    d->frame_samples = frame_samples;
     return d;
 }
 
-void aac_eld_decoder_destroy(void *handle) {
-    aac_eld_t *d = (aac_eld_t *) handle;
+void aac_raw_decoder_destroy(void *handle) {
+    raw_aac_t *d = (raw_aac_t *) handle;
     if (d == NULL) return;
     if (d->dec != NULL) aacDecoder_Close(d->dec);
     free(d);
 }
 
 void aac_eld_decoder_reset(void *handle) {
-    aac_eld_t *d = (aac_eld_t *) handle;
+    raw_aac_t *d = (raw_aac_t *) handle;
     if (d == NULL || d->dec == NULL) return;
     aacDecoder_SetParam(d->dec, AAC_TPDEC_CLEAR_BUFFER, 1);
 }
 
-int aac_eld_decoder_decode(void *handle, const uint8_t *data, size_t len,
+int aac_raw_decoder_decode(void *handle, const uint8_t *data, size_t len,
                            int16_t *out_pcm, int out_samples_per_channel) {
-    aac_eld_t *d = (aac_eld_t *) handle;
+    raw_aac_t *d = (raw_aac_t *) handle;
     if (d == NULL || d->dec == NULL || data == NULL || len == 0 || out_pcm == NULL) return -1;
 
     /* FDK takes a non-const pointer but only reads from it. */
@@ -164,6 +163,21 @@ int aac_eld_decoder_decode(void *handle, const uint8_t *data, size_t len,
     if (err != AAC_DEC_OK) return -1;
 
     CStreamInfo *si = aacDecoder_GetStreamInfo(d->dec);
-    if (si == NULL) return -1;
+    if (!si || si->sampleRate != d->sample_rate || si->numChannels != d->channels ||
+        si->frameSize <= 0 || si->frameSize > out_samples_per_channel) return -1;
     return si->frameSize;
+}
+
+void *aac_eld_decoder_create(int sample_rate, int channels, int frame_samples) {
+    return aac_raw_decoder_create(8, sample_rate > 0 ? sample_rate : 44100,
+                                  channels > 0 ? channels : 2, frame_samples > 0 ? frame_samples : 480);
+}
+
+void aac_eld_decoder_destroy(void *handle) {
+    aac_raw_decoder_destroy(handle);
+}
+
+int aac_eld_decoder_decode(void *handle, const uint8_t *data, size_t len,
+                           int16_t *out_pcm, int out_samples_per_channel) {
+    return aac_raw_decoder_decode(handle, data, len, out_pcm, out_samples_per_channel);
 }

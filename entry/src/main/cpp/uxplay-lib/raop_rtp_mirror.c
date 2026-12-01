@@ -943,6 +943,13 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
     MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
 }
 
+int raop_rtp_mirror_is_running(raop_rtp_mirror_t *mirror) {
+    MUTEX_LOCK(mirror->run_mutex);
+    int running = mirror->running;
+    MUTEX_UNLOCK(mirror->run_mutex);
+    return running;
+}
+
 void raop_rtp_mirror_stop(raop_rtp_mirror_t *raop_rtp_mirror) {
     assert(raop_rtp_mirror);
 

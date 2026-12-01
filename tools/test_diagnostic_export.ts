@@ -74,7 +74,7 @@ function fixture(t: TestContext, sdkApiVersion = 22, folderSelection = true) {
       save(options: SaveOptions) { selections.push(options); return picker.choose(options); }
     } },
     util: { TextEncoder: { create: () => ({ encodeInto: (text: string) => new TextEncoder().encode(text) }) } },
-    libentry: { setCallbacks() {}, getStats: () => stats }, hilog: { info() {} },
+    libentry: { getMediaSnapshot: () => undefined, setCallbacks() {}, getStats: () => stats }, hilog: { info() {} },
     ReceiverName: class { close() {} }, XComponentController: class {},
     setInterval: (fn: () => void) => { tick = fn; return 1; }, clearInterval() {}
   });

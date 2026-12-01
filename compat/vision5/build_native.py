@@ -35,7 +35,7 @@ def main():
     sources = [uxplay / path for path in re.findall(r'\$\{UX\}/([^\s)]+\.c)\b', cmake)]
     sources.extend(plist / path for path in re.findall(r'\$\{PLIST\}/([^\s)]+\.c)\b', cmake))
     sources.extend(CPP / path for path in (
-        'dnssd_ohos.c', 'host_ohos.c', 'cast_server.cpp', 'airplay_events.cpp'))
+        'dnssd_ohos.c', 'host_ohos.c', 'cast_server.cpp', 'media_snapshot.cpp', 'direct_video.cpp', 'direct_media.cpp', 'slideshow.cpp', 'airplay_events.cpp'))
     sources.extend([COMPAT / 'receiver.cpp', COMPAT / 'audio.cpp', CPP / 'aac_eld_decoder.c'])
     audio_includes, audio_archives = audio_dependencies(args.native_sdk.resolve(), args.deps_dir.resolve())
 
