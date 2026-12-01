@@ -41,7 +41,7 @@ python3 compat/vision5/build_native.py \
 python3 compat/vision5/build_hap.py "$FA_PROJECT" --node "$NODE_HOME/bin/node"
 ```
 
-新生成的工程已经编译了原生库，可以直接运行第二条命令。脚本在构建期间为该工程的 Hvigor 替换 FA 页面和窗口模板，结束后还原。取 `$FA_PROJECT/entry/build/default/outputs/default/entry-default-signed.hap` 安装到调试 Profile 覆盖的电视。请将含有签名的工程保存在本机私有目录。手机 Stage HAP 使用 DevEco Studio 的签名配置另行构建。
+新生成的工程已经编译了原生库，可以直接运行第二条命令。脚本在构建期间为该工程的 Hvigor 替换 FA 页面和窗口模板，结束后还原。若 Hvigor 报告构建失败、未生成新 HAP 或新 HAP 校验失败，脚本会以非零状态退出，并还原上一次的 HAP。构建成功后，取 `$FA_PROJECT/entry/build/default/outputs/default/entry-default-signed.hap` 安装到调试 Profile 覆盖的电视。请将含有签名的工程保存在本机私有目录。手机 Stage HAP 使用 DevEco Studio 的签名配置另行构建。
 
 ## 设备名
 

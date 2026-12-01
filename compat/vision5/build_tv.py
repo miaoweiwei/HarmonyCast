@@ -11,9 +11,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import zipfile
 
 from audio_deps import FFMPEG, ROOT, prepare_source
+from build_hap import OUTPUT_DIR
 
 COMPAT = Path(__file__).resolve().parent
 
@@ -71,19 +71,12 @@ def build(project, sdk_root, native_sdk, openssl, deps, offline):
     libs = project / 'entry/libs/arm64-v8a'
     subprocess.run([sys.executable, COMPAT / 'build_native.py', '--native-sdk', native_sdk,
                     '--openssl', openssl, '--deps-dir', deps, '--out-dir', libs], check=True)
-    subprocess.run([sys.executable, COMPAT / 'build_hap.py', project], check=True)
-    hap = project / 'entry/build/default/outputs/default/entry-default-unsigned.hap'
-    with zipfile.ZipFile(hap) as package:
-        manifest = json.loads(package.read('config.json'))
-        if (manifest['app']['bundleName'] != 'com.miaoweiwei.flowcast'
-                or manifest['app']['apiVersion']['compatible'] != 8
-                or manifest['module']['deviceType'] != ['tv']):
-            raise RuntimeError('HAP manifest does not describe the API 8 FlowCast TV application')
-        for library in ('libflowcast_live.so', 'libflowcastpixel.so'):
-            if package.read('libs/arm64-v8a/' + library) != (libs / library).read_bytes():
-                raise RuntimeError('Native library differs from the current build: ' + library)
-        if b'Lcom/miaoweiwei/flowcast/MainAbility;' not in package.read('classes.dex'):
-            raise RuntimeError('HAP is missing the compiled FA MainAbility')
+    packaged = subprocess.run([sys.executable, COMPAT / 'build_hap.py', project])
+    if packaged.returncode:
+        raise SystemExit(packaged.returncode)
+    hap = project / OUTPUT_DIR / 'entry-default-unsigned.hap'
+    if not hap.is_file():
+        raise SystemExit(f'Hvigor assembleHap did not produce the expected unsigned TV package: {hap.name}')
     return hap
 
 

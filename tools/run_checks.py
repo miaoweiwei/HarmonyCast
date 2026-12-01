@@ -30,6 +30,7 @@ def main():
             raise SystemExit('Required host tool not found: ' + tool)
     run(['node', '--experimental-strip-types', '--test', *sorted((ROOT / 'tools').glob('test_*.ts'))])
     run(['python3', '-m', 'unittest', 'discover', '-s', 'tools/device', '-p', 'test_*.py'])
+    run(['python3', 'tools/test_vision5_build.py'])
     run(['python3', 'tools/verify_airplay_volume.py', '--selftest'])
     run(['python3', 'tools/test_airplay_events.py'])
     run(['python3', 'tools/test_pin_protocol.py', sdk])
