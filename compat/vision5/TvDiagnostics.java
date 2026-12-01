@@ -18,7 +18,9 @@ final class TvDiagnostics {
     private final SimpleDateFormat clock = new SimpleDateFormat("HH:mm:ss", Locale.ROOT);
     private boolean baseline;
     private long previousTimeNs, previousSession, previousFullscreen;
+    private int previousDecoderGeneration;
     private int previousFrames, previousDecoded, previousPresented;
+    private int lastSeenFrames, lastSeenDecoded, lastSeenPresented;
     private Rates measured = Rates.UNAVAILABLE;
     private Rates fullscreen;
     private long fullscreenTimeNs;
@@ -74,14 +76,20 @@ final class TvDiagnostics {
         fullscreen = null;
     }
 
-    void sample(int clients, long session, int frames, int decoded, int presented, long fullscreenPeriod, long now) {
+    void sample(int clients, long session, int decoderGeneration, int frames, int decoded, int presented,
+                long fullscreenPeriod, long now) {
         if (clients <= 0) {
             resetRates();
             return;
         }
         long elapsed = now - previousTimeNs;
-        if (!baseline || session != previousSession || elapsed <= 0 || elapsed > MAX_WINDOW_NS ||
-                frames < previousFrames || decoded < previousDecoded || presented < previousPresented) {
+        // Short polls do not advance the rate window, but can reveal a counter reset within it.
+        boolean countersDropped = frames < lastSeenFrames || decoded < lastSeenDecoded || presented < lastSeenPresented;
+        lastSeenFrames = frames;
+        lastSeenDecoded = decoded;
+        lastSeenPresented = presented;
+        if (!baseline || session != previousSession || decoderGeneration != previousDecoderGeneration ||
+                elapsed <= 0 || elapsed > MAX_WINDOW_NS || countersDropped) {
             resetRates();
         } else if (elapsed < MIN_WINDOW_NS) {
             // An extra settings/pairing poll must not turn a few microseconds into an FPS spike.
@@ -98,6 +106,7 @@ final class TvDiagnostics {
         baseline = true;
         previousTimeNs = now;
         previousSession = session;
+        previousDecoderGeneration = decoderGeneration;
         previousFrames = frames;
         previousDecoded = decoded;
         previousPresented = presented;

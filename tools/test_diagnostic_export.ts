@@ -68,6 +68,7 @@ function fixture(t: TestContext, sdkApiVersion = 22, folderSelection = true) {
     nativeCloseErrno: 0, nativeCloseBytes: 0, nativeCloseKind: 0 };
   const Index = runInNewContext(pageClass, {
     receiverRuntime: runtime, diagnostics, deviceInfo: { sdkApiVersion },
+    systemDateTime: { TimeType: { STARTUP: 0 }, getUptime: () => performance.now() },
     canIUse: (capability: string) => folderSelection && capability === 'SystemCapability.FileManagement.UserFileService.FolderSelection',
     fileIo: io, picker: { DocumentSaveOptions: class {}, DocumentViewPicker: class {
       save(options: SaveOptions) { selections.push(options); return picker.choose(options); }

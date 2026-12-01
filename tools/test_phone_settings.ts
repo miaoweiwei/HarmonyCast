@@ -80,6 +80,7 @@ function phone() {
   const runtime = { currentWindow: receiverWindow, lifecycle: { setActive() {} } };
   const Index = runInNewContext(pageClass, {
     picker: { DocumentSaveOptions: class {} },
+    systemDateTime: { TimeType: { STARTUP: 0 }, getUptime: () => performance.now() },
     getContext: () => context, display: { getDefaultDisplaySync: () => screen },
     preferences, libentry: native, deviceInfo: { sdkApiVersion: 22 }, ReceiverName: class { close() {} }, XComponentController: class { getXComponentSurfaceId() { return "9007199254740993"; } },
     detectDisplayModes, pairingModeFromSetting, sessionPhase, panelVisible, diagnostics: { sample() {}, describe() {}, events: [] },

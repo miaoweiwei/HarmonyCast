@@ -153,6 +153,7 @@ public final class MainAbility extends Ability {
     private volatile boolean closing;
     private volatile boolean destroyed;
     private volatile Codec decoder;
+    private int decoderGeneration; // Bridge reader tracks successful decoder starts between stats replies.
     private volatile Boolean decoderLowLatencyRequested;
     private volatile Process core;
     private volatile ServerSocket listener;
@@ -983,6 +984,7 @@ public final class MainAbility extends Ability {
             // Timestamp and read all counters at receipt. Queued UI work can run much later.
             long period = diagnostics.fullscreenPeriod();
             long sampleTime = System.nanoTime();
+            int sampleDecoderGeneration = decoderGeneration;
             int sampleDecoded = decoded;
             int samplePresented = presentedFrames();
             long sampleFullscreen = period == diagnostics.fullscreenPeriod() ? period : 0;
@@ -1009,8 +1011,8 @@ public final class MainAbility extends Ability {
                     connections = snapshot.clients;
                     syncScreenOn();
                 }
-                diagnostics.sample(snapshot.clients, snapshot.session, snapshot.videoFrames, sampleDecoded,
-                    samplePresented, sampleFullscreen, sampleTime);
+                diagnostics.sample(snapshot.clients, snapshot.session, sampleDecoderGeneration, snapshot.videoFrames,
+                    sampleDecoded, samplePresented, sampleFullscreen, sampleTime);
                 refresh();
             });
             return;
@@ -1112,6 +1114,7 @@ public final class MainAbility extends Ability {
             if (next == null) throw new IOException("无法启动 H.264 解码器");
             decoderLowLatencyRequested = lowLatency;
             decoder = next;
+            decoderGeneration++;
             videoWidth = width;
             videoHeight = height;
         }

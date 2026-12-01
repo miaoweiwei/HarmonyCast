@@ -4,7 +4,7 @@
  */
 
 import { common } from "@kit.AbilityKit";
-import { BusinessError, deviceInfo } from "@kit.BasicServicesKit";
+import { BusinessError, deviceInfo, systemDateTime } from "@kit.BasicServicesKit";
 import { cryptoFramework } from "@kit.CryptoArchitectureKit";
 import { hilog } from "@kit.PerformanceAnalysisKit";
 import { display, window } from "@kit.ArkUI";
@@ -622,7 +622,7 @@ struct Index {
     this.pairingPin = "";
     this.uiVisible = true;
     receiverRuntime.lifecycle.setActive(false);
-    diagnostics.sample(libentry.getStats(), Date.now());
+    diagnostics.sample(libentry.getStats(), systemDateTime.getUptime(systemDateTime.TimeType.STARTUP));
     diagnostics.lastDisconnect = reason;
     this.frameCount = 0;
     this.decodedCount = 0;
@@ -804,7 +804,7 @@ struct Index {
         this.refreshDiscovery();
       }
       this.pairingPin = this.pinMode !== 0 && this.receiverPhase !== "STOPPED" ? libentry.getPairingPin() : "";
-      diagnostics.sample(stats, Date.now());
+      diagnostics.sample(stats, systemDateTime.getUptime(systemDateTime.TimeType.STARTUP));
       this.offeredWidth = stats.offeredWidth;
       this.offeredHeight = stats.offeredHeight;
       this.nativeReady = stats.nativeReady;

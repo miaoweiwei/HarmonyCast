@@ -114,6 +114,36 @@ test('FPS uses counter deltas, resets on session replacement, disconnect, rollba
   d.sample(stats(20, 350, 1, 3), 16000); assert.equal(d.rates.receive, -1);
 });
 
+test('a counter reset between FPS updates starts a fresh sampling window', () => {
+  for (const reset of [stats(140, 190), stats(190, 140)]) {
+    const d = new Diagnostics();
+    d.sample(stats(0, 0), 1000);
+    d.sample(stats(120, 120), 3000);
+    d.sample(stats(180, 180), 4000);
+    d.sample(reset, 4500);
+    assert.equal(d.rates.receive, -1);
+    assert.equal(d.rates.decode, -1);
+    d.sample(stats(reset.videoFrames + 30, reset.decodedFrames + 29), 5000);
+    assert.equal(d.rates.receive, -1);
+    d.sample(stats(reset.videoFrames + 120, reset.decodedFrames + 118), 6500);
+    assert.equal(d.rates.receive, 60);
+    assert.equal(d.rates.decode, 59);
+  }
+});
+
+test('renegotiating the input format invalidates FPS even if both counters have caught up', () => {
+  for (const format of [{ width: 1280 }, { height: 720 }, { codec: 2 }]) {
+    const d = new Diagnostics();
+    d.sample(stats(0, 0), 1000);
+    d.sample(stats(120, 120), 3000);
+    d.sample({ ...stats(140, 139), ...format }, 3500);
+    assert.equal(d.rates.receive, -1);
+    d.sample({ ...stats(260, 257), ...format }, 5500);
+    assert.equal(d.rates.receive, 60);
+    assert.equal(d.rates.decode, 59);
+  }
+});
+
 test('codec labels follow native values 1=H.264, 2=HEVC, with unknown kept explicit', () => {
   const d = new Diagnostics(); const state = new LifecycleState();
   for (const [codec, label] of [[1, 'H.264'], [2, 'HEVC'], [0, '未知']] as const) {

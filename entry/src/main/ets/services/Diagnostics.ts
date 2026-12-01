@@ -38,8 +38,8 @@ export class Diagnostics {
   lastDisconnect: string = '尚未观察到连接结束';
   lastEventClose: string = '尚未观察到事件通道结束';
   private closeCount: number = 0;
-  private time: number = 0;
-  private previous: CastStats | null = null;
+  private baselineTime: number = 0;
+  private baseline: CastStats | null = null;
 
   event(message: string): string {
     const safe = redact(message);
@@ -63,18 +63,23 @@ export class Diagnostics {
       this.lastDisconnect = '连接已结束；发送端或网络原因未知，请结合生命周期事件';
       this.event(this.lastDisconnect);
     }
-    const p = this.previous;
-    if (stats.connections <= 0 || p === null || p.connections <= 0 || stats.videoFrames < p.videoFrames ||
-      stats.decodedFrames < p.decodedFrames || stats.nativeSession !== p.nativeSession || now <= this.time || now - this.time > 5000) {
+    const last = this.stats;
+    const start = this.baseline;
+    const elapsed = now - this.baselineTime;
+    // A short poll can reveal a stream reset before the next two-second FPS update.
+    if (last === null || start === null || stats.connections <= 0 || last.connections <= 0 ||
+      stats.nativeSession !== last.nativeSession || stats.videoFrames < last.videoFrames ||
+      stats.decodedFrames < last.decodedFrames || stats.width !== last.width ||
+      stats.height !== last.height || stats.codec !== last.codec || elapsed <= 0 || elapsed > 5000) {
       this.rates = new FrameRates();
-      this.previous = stats;
-      this.time = now;
-    } else if (now - this.time >= 2000) {
-      const seconds = (now - this.time) / 1000;
-      this.rates.receive = (stats.videoFrames - p.videoFrames) / seconds;
-      this.rates.decode = (stats.decodedFrames - p.decodedFrames) / seconds;
-      this.previous = stats;
-      this.time = now;
+      this.baseline = stats;
+      this.baselineTime = now;
+    } else if (elapsed >= 2000) {
+      const seconds = elapsed / 1000;
+      this.rates.receive = (stats.videoFrames - start.videoFrames) / seconds;
+      this.rates.decode = (stats.decodedFrames - start.decodedFrames) / seconds;
+      this.baseline = stats;
+      this.baselineTime = now;
     }
     this.stats = stats;
   }
