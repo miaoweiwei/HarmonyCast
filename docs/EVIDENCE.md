@@ -18,12 +18,14 @@
 | 主动分辨率协商 | 原生 `updateDisplayInfo` 收到真实 1080p/1440p/4K 码流；同一控制 owner 多轮切换 | `validation/native-airplay-2026-11-19/REPORT.md` |
 | 4K 回切稳定性 | 首次握手与热切换统一为高像素最高 30fps；初连 + 三轮 1080p→4K + 1440p→4K 均达目标尺寸 | `validation/display-2026-11-20/REPORT.md` |
 | 生命周期/亮屏/诊断 | 真实任务 ID、窗口亮屏读回、文件选择器导出并回读脱敏 JSON | `validation/lifecycle-2026-11-19/REPORT.md` |
-| 旧版后台约 31 秒中断 | 系统记录 `FROZEN_AFTER_ENTER_BG`，随后视频服务执行 SuspendHandler。当前手机版本收到后台通知时会主动断开 | `validation/display-2026-11-20/REPORT.md` |
-| 异常状态与关闭诊断 | 释放失败保留所有权、亮屏读回、申请期通知合并；关闭原因/errno 有界脱敏 | `validation/fixes-2026-11-20/REPORT.md` |
+| 旧版手机退后台 | 约半分钟后解码停止。系统记录 `FROZEN_AFTER_ENTER_BG`，随后视频服务执行 SuspendHandler，连接之后超时。当前手机收到后台通知时会主动断开，仍需用新包复测 | `validation/display-2026-11-20/REPORT.md` |
+| 关闭诊断 | 真机导出过含套接字错误分类及 errno 的报告。同轮主机测试使用 SDK 替身验证释放失败保留所有权、窗口属性读回和申请期间的通知合并 | `validation/fixes-2026-11-20/REPORT.md` |
 
 Vision 5（NYHS-360A）已安装 API 8 FA 签名调试包。macOS 13.7.7 验证了原生镜像和扩展桌面，4K 扩展桌面的输入为 3840 × 2160，电视应用窗口为 1920 × 1080。iPhone 13 原生镜像已验证，并有用户从 Mate 80 Pro 直接切换到电视、再次输码成功的记录。[分机型真机记录](STATUS.md)
 
 ## 3. 事件通道
+
+接收器使用 `updateDisplayInfo` 主动请求发送端切换分辨率。该事件通道仅接受 IPv4 地址，通过明文 RTSP/TCP 传送命令，尚未实现 IPv6 或加密事件传输。[事件通道实现](../entry/src/main/cpp/airplay_events.cpp)
 
 本机 `validation/review-2026-11-20/REPORT.md` 记录的三项状态机缺陷已在 `2908c66` 修复。评审还观察到空闲事件通道收到数据时会关闭。当前实现用 `recv(MSG_PEEK)` 查看最多 16 字节，区分 EOF、套接字错误和空闲输入。诊断对输入前缀仅记录长度及类型。TCP 回环回归覆盖 EOF、文本和二进制数据。空闲时收到未预期输入仍会关闭事件通道，真机上是否存在需要处理的此类消息仍待确认。[通道实现](../entry/src/main/cpp/airplay_events.cpp) · [回环用例](../tools/test_airplay_events.py)
 
@@ -32,7 +34,7 @@ Vision 5（NYHS-360A）已安装 API 8 FA 签名调试包。macOS 13.7.7 验证�
 ## 4. 未验证
 
 - 当前候选包仍待真机复测手机退后台断开、保持分屏可见时继续接收、锁屏解锁后重新发现与投屏，以及电视断网恢复。[验收步骤](../tools/device/README.md)
-- iPad 等其他发送设备、真实发送端到手机的 HEVC 投屏、IPv6 与加密事件通道仍待实测。主机已验证 FFmpeg 生成的 HEVC 码流经过手机解码输入路径后可逐帧还原。[码流验证记录](STATUS.md)
+- iPad 等其他发送设备、真实发送端到手机的 HEVC 投屏仍待实测。主机单独用 FFmpeg 回放 H.264 和 HEVC，各 30 帧经过手机解码输入和 SDK 替身后，软件解码的逐帧结果均与原码流一致。Vision 5 当前只接收 H.264 视频。[手机码流回放](../tools/test_video_replay.py) · [电视接收器](../compat/vision5/receiver.cpp)
 - 长时间音视频同步、4K 长期帧率、温度与功耗待测。现有延迟数据覆盖截图时间区间和合成器呈现，实体面板端到端延迟仍待测量。[逐帧取样记录](STATUS.md)
 - 手机外放与耳机听感仅有有限场景的用户反馈。
 - 发行签名、UxPlay GPLv3 与 FDK-AAC 组合许可、AAC 专利仍待发行前确认。[许可说明](../README.md#licensing)

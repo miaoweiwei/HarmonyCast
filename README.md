@@ -1,24 +1,26 @@
 # HarmonyCast
 
-流光易显（FlowCast）的目标是让安装应用的鸿蒙设备成为 Apple 设备的无线显示器。第一阶段验证 Mac 原生镜像和扩展桌面，以及 iPhone/iPad 原生 AirPlay 屏幕镜像。接收端覆盖鸿蒙手机、平板和智慧屏，兼容性以各设备的真机结果为准。主工程使用 ArkTS/ArkUI、C/C++ 协议核心、系统视频解码和 OHAudio。
+流光易显（FlowCast）让鸿蒙设备接收 Apple 设备的无线投屏。Mate 80 Pro 和华为 Vision 5 已有 Mac 原生镜像、扩展桌面及 iPhone 13 屏幕镜像的真机记录。主工程使用 ArkTS/ArkUI、C/C++ 协议核心、系统视频解码和 OHAudio。Stage 包声明支持手机、平板、二合一和电视，仅构建 ARM64 版本。Vision 5 使用独立的 API 8 电视包。iPad 发送端以及其他接收机型仍待验证。[机型与版本记录](docs/STATUS.md)
 
 ## 功能与边界
 
 - 多接口 mDNS、原生 AirPlay 视频和 AAC-ELD 音频接收；Mac 不需要配套控制程序。
 - 手机和电视主页显示局域网离线、正在发布或已广播。看到“正在广播，等待连接”后，可在同一局域网的 Apple 设备上选择显示的名称。
-- 手机上，应用完全退到后台时会结束投屏并停止广播。回到前台后会重新等待连接，发送端可再次选择手机。分屏切换焦点可以继续投屏。在应用里手动停止接收后，同一次打开期间切换前后台会保留停止状态。
+- 手机上，应用收到系统的进入后台通知时会结束投屏并停止广播，回到前台后重新等待连接。仅切换分屏焦点不会触发应用的停止逻辑，分屏画面能否持续更新仍待真机复测。在应用里手动停止接收后，同一次打开期间切换前后台会保留停止状态。
 - 手机和电视分别在「设置 → 连接配对码」选择「关闭」「首次连接输码」或「每次连接都输码」。首次模式记住已配对的发送设备。每次模式在新投屏开始时显示新的四位码，可在两分钟内输入。新安装默认关闭，升级沿用这台接收器已有的选择。
 - 断开投屏后可在设置中确认清除已配对设备。电视需要先启动接收。清除后，首次输码模式会要求原先已配对的发送端重新输码。
 - 分辨率默认「自动」，优先选最高可接收尺寸。「流畅优先」会在 1080p 像素量以内优先选择能协商 60 fps 的尺寸。发送端决定实际视频尺寸和帧率。
 - 手机和电视都能记住等比显示或居中裁剪。手机支持手动与自动横竖屏，两端均有本机声音开关。
 - 原生 `updateDisplayInfo` 主动请求当前会话调整分辨率；分别显示目标、已请求和实际解码尺寸。
-- 会话资源管理、前台投屏窗口保持亮屏、诊断页与用户选择位置的脱敏 JSON 导出。
-- 手机导出诊断时，请保留默认的时间戳文件名，或输入一个新名称。如果所选文档已有内容，应用会提示另存。
+- 前台投屏时，应用请求保持窗口亮屏，断开后恢复原有窗口策略。使用日常电源设置时，静止画面能否持续显示到超过系统息屏时间，仍待两台设备复测。
+- 手机通过系统文件选择器导出脱敏 JSON，建议使用默认时间戳或新文件名。若选择器交回的文件仍有内容，应用会提示另存。电视优先写入下载目录，下载服务不可用时会尝试应用目录并显示保存位置。
 - Vision 5 的诊断页分别显示接收、解码和呈现帧率。全屏投屏后打开控制面板导出报告，可以查看最近一次完整全屏采样的时长和采样距今多久。
 
-已在 Mate80 Pro / HarmonyOS 7 与 macOS 26.6.2 上分项验证，实际达到 1080p、1440p、4K 码流。2026-11-20 将首次握手和原生热切换统一为高分辨率最高 30fps 的兼容配置，最终包首次实际收到 4K，同一控制会话内三轮 1080p→4K 回切均达到真实码流尺寸；不保证 4K60 或任意设备结果。超过 1920×1080 像素量时将声明上限及刷新率限制在 30，较低配置保留；1080p 以内保留最高 60fps 能力，发送端仍可能选择 30Hz。异常清理、窗口状态和通知竞争修复及脱敏关闭诊断保留，25 项相关主机回归及协议检查通过。旧版曾在退后台时被系统冻结。新版主动断开后的分屏切换、锁屏和重连还需在手机上复测。详见[验证范围](docs/STATUS.md)。
+Mate 80 Pro（HarmonyOS 7）与 macOS 26.6.2 的历史真机测试收到过 1080p、1440p 和 4K 码流，同一会话内三轮从 1080p 切回 4K 均达到目标解码尺寸。超过 1920×1080 像素量时，协商帧率上限为 30 fps，1080p 以内最高可声明 60 fps。[验证范围](docs/STATUS.md)
 
-华为 Vision 5 使用兼容 API 8 的签名调试 HAP。Mac 原生扩展桌面已实测 4K 输入并全屏显示在系统提供的 1080p 窗口。早期版本也已验证 Mac 镜像和 iPhone 13 原生屏幕镜像。各机型的验证进度见[验证范围](docs/STATUS.md)。当前不包含 Miracast、跨网、反控或多设备同屏。
+Vision 5 的历史真机验收使用 API 8 签名调试 HAP。Mac 原生扩展桌面实测收到 4K 输入，画面全屏显示在系统提供的 1080p 窗口。当前电视接收器使用 H.264。手机按硬件解码能力声明 HEVC，真实发送端与手机的 HEVC 协商和显示仍待验证。[验证范围](docs/STATUS.md)
+
+当前不包含 Miracast、跨网、反控或多设备同屏。
 
 ## 目录
 
@@ -26,7 +28,7 @@
 | --- | --- |
 | `entry/src/main/ets` | 页面、生命周期、诊断 |
 | `entry/src/main/cpp` | 协议、视频、音频、系统桥接及第三方源码 |
-| `compat/vision5` | Vision 5 的 API 8 FA 入口，沿用手机页面布局及公共 AirPlay 核心 |
+| `compat/vision5` | Vision 5 的 API 8 Java FA 页面、遥控器和音视频适配，与手机共用 AirPlay 核心 |
 | `entry/src/mock` | DevEco 预览替身，不验证真实协议 |
 | `tools` | 依赖准备与离线回归 |
 | `third_party/sources.json` | 外部依赖版本、URL、SHA-256 |
@@ -61,15 +63,29 @@ python3 tools/prepare_deps.py
 
 模板默认生成无签名包。真机安装前在 DevEco 本机配置开发者账号签名及设备授权。`build-profile.json5` 和 `local.properties` 不进入 Git；不要覆盖已有本机签名配置。
 
+## 构建手机 HAP（Linux x86_64）
+
+已使用华为官方命令行工具 6.0.2.670 和 26.0.0.865 构建 ARM64 手机包。项目模板的目标为 API 22，最低 API 12。准备 Python 3.9+、Perl、make，并将 `JAVA_HOME` 指向与工具链兼容的 JDK（本项目在 Linux 上使用 JDK 21）。将 `HARMONY_CLT` 设为解压后含 `bin/` 和 `sdk/` 的 `command-line-tools` 目录，在仓库根目录运行：
+
+```sh
+cp -n build-profile.example.json5 build-profile.json5
+export DEVECO_SDK_HOME="$HARMONY_CLT/sdk"
+python3 tools/prepare_deps.py
+"$HARMONY_CLT/bin/ohpm" install --all
+"$HARMONY_CLT/bin/hvigorw" --mode module -p product=default -p module=entry@default assembleHap --no-daemon
+```
+
+首次准备源码和工具依赖需要网络。默认未签名产物位于 `entry/build/default/outputs/default/entry-default-unsigned.hap`。Vision 5 的 Linux 工具版本和离线缓存要求见[电视兼容入口](compat/vision5/README.md)。
+
 ## 离线回归
 
 ```sh
 python3 tools/run_checks.py
 ```
 
-统一入口在本机验证窗口快速重建、设置保存失败后的恢复、双端分辨率选择、清除配对记录、诊断脱敏、音量、原生事件 TCP、解码尺寸和 DNS-SD 广播。Linux 使用主机 Clang、JDK、Node.js 24 和已准备的 HarmonyOS Native SDK，并将 `FLOWCAST_HOST_LIBCRYPTO` 设为本机 OpenSSL 3 共享库的完整路径。macOS 默认使用 SDK 随附的主机 OpenSSL。设备端的电源、帧率及接收表现见[真机验收步骤](tools/device/README.md)。
+先运行上面的依赖准备命令。统一入口使用主机 Clang、Clang++、Node.js 24 和 HarmonyOS Native SDK。Linux 还需将 `FLOWCAST_HOST_LIBCRYPTO` 设为主机 OpenSSL 3 共享库的完整路径。macOS 默认查找 SDK 自带的 `libcrypto.3.dylib`，也可用该变量指定主机库。已覆盖窗口重建、设置和配对、诊断导出、音视频适配、原生事件 TCP、DNS-SD，以及旧版电视打包的失败处理。设备端的电源、帧率及接收表现见[真机验收步骤](tools/device/README.md)。
 
-Linux 上执行 `python3 tools/run_checks.py --require-all` 可检查是否有项目跳过。此模式包含电视接收器的回环连接、手机 N-API 回调及音频编解码回归。回环测试需要主机 OpenSSL 开发头文件和支持 `--wrap` 的链接器。音频测试可使用主机的 FDK-AAC、FFmpeg 开发库，也可将 `FLOWCAST_TV_AUDIO_DEPS` 指向已按电视构建流程准备的源码缓存目录。
+Linux 上执行 `python3 tools/run_checks.py --require-all` 会在有检查跳过时返回失败。普通模式和严格模式都会运行手机、电视接收器的本机 TCP 回环测试，需要主机 OpenSSL 开发头文件和库、支持 `--wrap` 的链接器及本机套接字权限。macOS 跳过这一回环测试。电视 Java 测试需要 JDK。电视音频测试可通过 `pkg-config` 查找 FDK-AAC、FFmpeg 开发库，也可将 `FLOWCAST_TV_AUDIO_DEPS` 指向备有这两份源码归档的电视依赖缓存，再用 CMake 和 make 编译主机库。
 
 要单独验证手机的视频输入路径，可运行 `python3 tools/test_video_replay.py`。主机需安装带 libx264、libx265 的 FFmpeg 及 ffprobe。测试生成 H.264 和 HEVC 码流，经接收器送入解码缓冲区，再用 FFmpeg 解码并逐帧比较。
 
@@ -87,6 +103,6 @@ Git 不包含签名材料、凭据、HAP、构建产物和 `validation/` 的原�
 
 项目按 GPLv3 组织，第三方文件保留各自原始许可。顶层[LICENSE](LICENSE)不改变第三方许可，详见[第三方说明](THIRD_PARTY_NOTICES.md)。
 
-FDK-AAC 使用独立 Fraunhofer 许可，不授予 AAC 专利许可。与 GPLv3 组合发行的兼容性及专利授权仍需解决。当前不提供公开二进制或 AppGallery 合规承诺。
+FDK-AAC 使用独立的 Fraunhofer 许可。向他人分发含 FDK-AAC 的二进制时，随附材料须包含完整许可，并须向接收者免费提供完整的 FDK-AAC 源码及改动。该许可不授予 AAC 专利许可。与 GPLv3 组合发行及上架所需的授权仍待核查。[FDK-AAC 许可原文](licenses/FDK-AAC-NOTICE)
 
 后续工作见[功能清单](BACKLOG.md)。

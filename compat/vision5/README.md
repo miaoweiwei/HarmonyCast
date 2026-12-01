@@ -2,7 +2,7 @@
 
 同一仓库生成两个鸿蒙 HAP。手机使用根目录的 Stage 工程和 ArkUI，Vision 5 使用 HarmonyOS API 8 的 Java FA。两者共用 `entry/src/main/cpp` 中的 AirPlay 接收、设备广播和在线显示协商。窗口、硬件解码、音频输出和遥控器焦点由对应系统的适配代码负责。
 
-两端都有自动、流畅优先、本机屏幕和按解码能力筛选的 720p、1080p、1440p、4K 目标。电视默认自动选择最高候选尺寸。流畅优先会结合屏幕刷新率和解码能力，在 1080p 像素量以内优先选 60 fps；当前投屏需要更改帧率配置时，可以等到断开，也可手动重连。选择本机屏幕时使用系统显示区域的尺寸。设置中分别显示请求目标和实际解码输出。遥控器确认键可唤回面板，调整投屏声音、等比适配或铺满裁剪。
+两端都有自动、流畅优先、本机屏幕和按解码能力筛选的 720p、1080p、1440p、4K 目标。电视默认自动选择最高候选尺寸。流畅优先会结合屏幕刷新率和解码能力，在 1080p 像素量以内优先选 60 fps。当前投屏需要更改帧率配置时，可以等到断开，也可手动重连。选择本机屏幕时使用系统显示区域的尺寸。电视设置中的「目标」是所选尺寸，「本次已请求」是接收器向发送端请求的尺寸。要核对实际画面大小，看控制面板的「实际接收」或诊断页的 H.264 尺寸。遥控器确认键可唤回面板，调整投屏声音、等比适配或铺满裁剪。
 
 电视启动接收后，可在空闲时确认清除已配对的发送设备。首次连接输码模式下，原先已配对的设备下次需要重新输码。
 
@@ -19,9 +19,10 @@
 
 Linux x86_64 也可使用这套工程。本次构建组合是 Node.js 18.20.1、JDK 21、华为 API 7 Native、华为 API 8 toolchains 3.1.1.4 和 OpenHarmony API 8 JS/toolchains 3.1.13.6。若下载的 JS SDK 缺少依赖，需按锁文件准备 `js/build-tools/ace-loader`（含 devDependencies）及其 `bin/ark/build` 子目录，再运行下方的离线构建。旧版 webpack 在 Node 18 上需要 `--openssl-legacy-provider`。[OpenHarmony 发布说明](https://github.com/openharmony/docs/blob/master/en/release-notes/OpenHarmony-v3.1.7-release.md)
 
-在仓库根目录执行以下命令。脚本从模板创建临时工程，用锁定的 Hvigor 2.4.2 构建，并逐字节核对 HAP 中的两份原生库与本次编译结果。默认产物是 `compat/vision5/build/FlowCast-Vision5-unsigned.hap`。
+在仓库根目录执行以下命令。脚本从模板创建临时工程，用锁定的 Hvigor 2.4.2 构建。打包时会读取整个 HAP 检查 ZIP 条目完整性，核对 API 8 电视入口清单和 `classes.dex` 中的 `MainAbility`，并逐字节比对两份 arm64 原生库与本次编译结果。默认产物是 `compat/vision5/build/FlowCast-Vision5-unsigned.hap`。
 
 ```sh
+export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--openssl-legacy-provider"
 python3 compat/vision5/build_tv.py \
   --sdk-root "$TV_SDK_ROOT" \
   --native-sdk "$LEGACY_NATIVE_SDK"
@@ -37,11 +38,14 @@ python3 compat/vision5/build_tv.py \
 python3 compat/vision5/build_native.py \
   --native-sdk "$LEGACY_NATIVE_SDK" \
   --openssl "$LEGACY_OPENSSL" \
+  --deps-dir .deps/vision5 \
   --out-dir "$FA_PROJECT/entry/libs/arm64-v8a"
-python3 compat/vision5/build_hap.py "$FA_PROJECT" --node "$NODE_HOME/bin/node"
+python3 compat/vision5/build_hap.py "$FA_PROJECT"
 ```
 
-新生成的工程已经编译了原生库，可以直接运行第二条命令。脚本在构建期间为该工程的 Hvigor 替换 FA 页面和窗口模板，结束后还原。若 Hvigor 报告构建失败、未生成新 HAP 或新 HAP 校验失败，脚本会以非零状态退出，并还原上一次的 HAP。构建成功后，取 `$FA_PROJECT/entry/build/default/outputs/default/entry-default-signed.hap` 安装到调试 Profile 覆盖的电视。请将含有签名的工程保存在本机私有目录。手机 Stage HAP 使用 DevEco Studio 的签名配置另行构建。
+新生成的工程已经编译了原生库，可以直接运行第二条命令。脚本默认使用 `PATH` 中的 `node`，在构建期间为该工程的 Hvigor 替换 FA 页面和窗口模板，结束后还原。若 Hvigor 报告构建失败、未生成新 HAP 或新 HAP 校验失败，脚本会以非零状态退出，并还原上一次的 HAP。
+
+仅生成未签名 HAP 时，脚本也可以构建成功。真机安装前，确认本轮生成了 `$FA_PROJECT/entry/build/default/outputs/default/entry-default-signed.hap`，并使用调试 Profile 覆盖的电视。请将含有签名的工程保存在本机私有目录。手机 Stage HAP 使用 DevEco Studio 的签名配置另行构建。
 
 ## 设备名
 

@@ -1,23 +1,31 @@
 # 真机脚本（默认不自动连接设备）
 
-这些脚本只做三件需要 HDC 的事：读取界面、重启接收端、抓日志。它们不安装包、不改系统设置、不绕过锁屏，也不会在无参数时自动挑选设备。
+设备脚本通过 HDC 读取界面、点击控件、重启手机接收端或抓取日志。每条设备命令都需要明确指定目标。日志摘要脚本只读取本地文件。
 
-前提：已用 DevEco Studio 或命令行完成签名安装，设备已通过 USB 或无线调试连接（`hdc list targets` 能看到序列号）。`hdc` 优先取 PATH，其次取 DevEco 默认路径。
+先用 DevEco Studio 或命令行签名安装应用，通过 USB 或无线调试连接手机。下例使用 `PATH` 中的 `hdc`，请从目标列表中复制连接标识。重启会结束手机当前的接收会话。
 
 ```sh
-SERIAL=<你的设备序列号>
-python3 tools/device/hc_ui.py dump --serial "$SERIAL"          # 打印带文本/类型的控件树
-python3 tools/device/hc_ui.py tap --serial "$SERIAL" --text 启动接收   # 唯一匹配才点击
-python3 tools/device/hc_ui.py tap-toggle --serial "$SERIAL" --index 0  # 切换第 1 个 Toggle
-sh tools/device/hc_restart.sh "$SERIAL"                        # 重启手机 Stage 入口并打印新 PID 与最近日志
-sh tools/device/hc_capture.sh "$SERIAL" <PID> /tmp/hc-live.log  # Ctrl-C 结束抓取
-python3 tools/device/summarize_log.py /tmp/hc-live.log          # 握手/尺寸/解码/关闭摘要
+hdc list targets
+printf '输入手机的 HDC 连接标识：'
+IFS= read -r SERIAL
+sh tools/device/hc_restart.sh "$SERIAL"  # 输出 pid=数字 及最近日志
+printf '输入上一步输出的 PID 数字：'
+IFS= read -r PID
+sh tools/device/hc_capture.sh "$SERIAL" "$PID" /tmp/hc-live.log  # Ctrl-C 结束抓取
+python3 tools/device/summarize_log.py /tmp/hc-live.log
 ```
 
-注意：
+需要从命令行操作手机界面时，先显示应用的控制面板。下面的点击示例从首页、设置已收起的状态开始，最后一步会切换「播放投屏声音」。
 
-- 每次操作前脚本都会重新 dump，坐标匹配不唯一时直接失败；不要复用旧坐标。
-- `--text`/`--type` 是针对当前 UI 语言的匹配，界面改版后先 `dump` 再点击。
+```sh
+python3 tools/device/hc_ui.py dump --serial "$SERIAL"  # 列出控件类型、文本及坐标范围
+python3 tools/device/hc_ui.py tap --serial "$SERIAL" --text 设置
+python3 tools/device/hc_ui.py dump --serial "$SERIAL"  # 核对设置页中的 Toggle
+python3 tools/device/hc_ui.py tap-toggle --serial "$SERIAL" --index 0
+```
+
+- 每次点击前，`hc_ui.py` 都会重新读取布局。`tap` 按 `--text` 匹配界面显示的文字，按 `--type` 匹配控件类型，两者可组合且必须唯一匹配。`tap-toggle` 按当前布局中的顺序选开关，索引从 0 开始。
+- 显式指定 HDC 时，`hc_ui.py` 使用 `--hdc`，重启和采集脚本可用环境变量 `HDC`。未指定时脚本先查 `PATH`，然后查 macOS 的 DevEco Studio 默认安装位置。
 - 采集脚本会先核对指定设备。未收到第一条日志就掉线时，原有日志文件会保留。摘要提取握手尺寸、解码计数、后台任务、冻结和断开等匹配字段。解码错误一栏统计 `err` 非零的采样条数；一次错误可能影响之后的多条采样。
 - 设备序列号、IP、日志和设备授权安装包不要提交到仓库。
 
@@ -27,7 +35,7 @@ python3 tools/device/summarize_log.py /tmp/hc-live.log          # 握手/尺寸/
 
 `hc_restart.sh` 和 `hc_capture.sh` 用于手机。手机和电视使用同一个包名，重启脚本先停止该包，再启动手机的 `EntryAbility`，对电视执行可能只把应用停掉。已核对 Vision 5 的 API 8 HAP，入口是 `.MainAbility`；电视接收子进程的输出写入应用缓存的 `receiver.log`，手机脚本按 `HarmonyCast` 和主进程 PID 抓取的日志无法覆盖这部分。Vision 5 固件上的 HDC 启动和日志过滤命令仍待真机确认。
 
-需要复验电视时，从电视桌面打开「流光易显」。投屏时按遥控器确认键显示面板，进入「诊断」查看「全部事件」，或点「导出脱敏诊断」保存这一轮的记录。
+使用本仓库的 Vision 5 模板复验时，从电视桌面打开「FlowCast」，进入后页面标题为「流光易显」。投屏时按遥控器确认键显示面板，进入「诊断」查看「全部事件」，或点「导出脱敏诊断」保存这一轮的记录。
 
 | 场景 | 操作 | 通过条件 |
 | --- | --- | --- |

@@ -4,7 +4,7 @@
 
 ## 已有基础
 
-Mate 80 Pro 和 Vision 5 已分别安装鸿蒙 HAP 并接收 Mac 扩展桌面。两端支持设备名广播、同名编号、按解码能力选择分辨率、前台保持亮屏、声音开关、画面适配和诊断。Vision 5 上有 iPhone 13 镜像的早期实测。自动分辨率仍按设备能力选择，Vision 5 最高协商 4K30。各项结果及适用版本见[验证记录](docs/STATUS.md)。
+Mate 80 Pro 和 Vision 5 的历史签名调试包都已接收过 Mac 扩展桌面和 iPhone 13 镜像。Vision 5 的自动档实测收到 3840 × 2160 输入，以最高 30 fps 协商，当时系统给应用的显示区域为 1920 × 1080。两端都实现了设备名广播、重名编号、按解码能力选择分辨率、前台保持亮屏、声音开关、画面适配和诊断。iPad 仍待发送端实测。[分机型验证记录](docs/STATUS.md)
 
 ## 第一阶段
 
@@ -16,7 +16,7 @@ Mate 80 Pro 和 Vision 5 已分别安装鸿蒙 HAP 并接收 Mac 扩展桌面。
 | 发送端切换（用户实测正常） | iPhone 13 投至 Mate 80 Pro，再切到 Vision 5；断开后 Mac 接手电视作为扩展屏；Mac 断开后 iPhone 可再次连接。 |
 | 投屏期间自动保持亮屏（已实现，待超时场景验收） | 使用设备日常的自动息屏或待机设置，关闭测试用的开发者「保持唤醒」。前台镜像或扩展桌面连接期间，让画面静止、停止触控及遥控器输入，等待超过设备设定的超时时间。手机应一直亮屏，电视应保持显示；结束投屏后恢复原窗口策略，按原系统设置休眠。 |
 | 换网后重新发现（Mate 断网重连已验证） | 无网启动后加入局域网、Wi-Fi 更换地址或网卡恢复时，两端共用的接收器会更新 AirPlay 广播。Mate 已实测重新加入原 Wi-Fi 后恢复广播，Mac 可解析并连接。后续补测切换到第二个局域网及电视断网重连。 |
-| 手动中断后恢复 | 验证用户主动锁屏或按电源键后，重新打开接收器时能否再次连接。手动电源操作由用户控制。 |
+| 手机退后台、分屏和锁屏恢复 | 主机回归已验证手机收到退后台通知时结束投屏并停止广播；回到前台后恢复等待连接，发送端再发起投屏。同一窗口内手动点过「停止」会保留停止状态。真机需分别确认按 Home 后发送端何时断开、分屏切换焦点时画面是否继续更新，以及锁屏解锁后能否重新发现并连接。[验收步骤](tools/device/README.md) |
 | 长时间使用 | 验证持续显示时的音画同步、实际帧间隔、分辨率切换、温度与功耗。对鼠标顿挫分段测量，再决定是否调整。 |
 | 覆盖更多鸿蒙设备 | 用其他手机、平板和智慧屏分别核对安装、发现、硬解及全屏效果；逐机记录实际可收分辨率、Mac 桌面模式和窗口大小。iPad 和更多 macOS 版本另列发送端验收。 |
 
@@ -24,11 +24,14 @@ Mate 80 Pro 和 Vision 5 已分别安装鸿蒙 HAP 并接收 Mac 扩展桌面。
 
 - **公共局域网的连接授权（已实现）**。手机和电视可分别选择首次配对或每次连接都输入屏上码。首次模式通过已登记公钥验证回访发送端，每次模式对新的投屏会话重新验证。iPhone 13 已验证从手机直接切到电视，两台都弹码并能显示画面。真机验证范围见[验证记录](docs/STATUS.md)。
 - **公开分发**。面向其他用户发包前准备发行签名并核查依赖许可，保留所需源码与 NOTICE。仓库已包含可独立打出未签名 HAP 的 [Vision 5 FA 模板](compat/vision5/README.md)。设备授权调试包用于开发验证。详见[许可记录](README.md#licensing)。
-- **协议兼容性**。HEVC、IPv6 和加密事件通道按发送端或网络的实际需求补测。手机退后台主动结束投屏，返回前台后恢复接收。分屏、锁屏和发送端重连按设备验收步骤复测。
+- **视频编码**。手机按硬件解码能力声明 HEVC。主机已回放 H.264 和 HEVC 码流，真实发送端与手机协商 HEVC 并通过硬解显示仍待验收。Vision 5 的兼容接收器只接收 H.264 视频。[码流验证记录](docs/STATUS.md)
+- **投屏中更改分辨率**。当前主动调整尺寸的事件通道使用 IPv4 和明文 RTSP/TCP。支持仅 IPv6 的对端或要求加密事件通道的发送端，需要扩展这条通道，再做互通测试。[事件通道实现](entry/src/main/cpp/airplay_events.cpp)
 - **Windows、安卓发送端**。留到第二阶段，分别验证镜像与独立扩展桌面。
 
 ## 本阶段可省略
 
 截图、录屏、演示批注、触控反控 Mac、扫码跨网、多设备同屏和手动码率控制均不影响一台 Apple 设备把一块鸿蒙屏幕当作无线显示器。暂不为这些场景新增入口或配套客户端。
 
-参考：[AirServer](https://support.airserver.com/support/solutions/articles/43000789665)、[Reflector](https://www.airsquirrels.com/reflector/features/mac-and-windows)、[AirScreen](https://www.airscreenapp.com/)、[乐播](http://h5.lebo.com.cn/news/mobileAboutNewsContent?id=1301)、[Duet](https://www.duetdisplay.com/zh/duet-replace-your-usb-monitor-with-software)、[Deskreen](https://github.com/pavlobu/deskreen)、[Sunshine/Moonlight](https://moonlight-stream.org/)。各平台支持范围不同，不表示 HarmonyOS 已具备这些能力。
+AirPlay 接收与 Mac 扩展桌面的产品参考见 [AirServer 第二显示器说明](https://support.airserver.com/support/solutions/articles/43000566279-how-can-i-use-airserver-as-a-second-screen-to-my-computer-)、[Reflector](https://www.airsquirrels.com/reflector/features/mac-and-windows) 和 [AirScreen](https://www.airscreenapp.com/)。
+
+其他投屏方式可参考[乐播客户端的镜像与扩展模式](https://www.lebo.cn/news/mobileAboutNewsContent?id=1301)、[Duet 软件显示器](https://www.duetdisplay.com/zh/duet-replace-your-usb-monitor-with-software)、[Deskreen 浏览器接收](https://github.com/pavlobu/deskreen)及 [Moonlight 游戏串流](https://moonlight-stream.org/)。流光易显各机型的支持情况以本项目的[验证记录](docs/STATUS.md)为准。
