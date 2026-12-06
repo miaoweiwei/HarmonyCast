@@ -61,7 +61,7 @@ DEVICE_OK(OH_AudioRenderer_Release, OH_AudioRenderer *)
 #undef DEVICE_OK
 }
 
-static void check_stream(int ct, int stream_rate, int stream_channels) {
+static void check_stream(int ct, int stream_rate, int stream_channels, int announced_samples = 0) {
     HANDLE_AACENCODER enc = nullptr;
     assert(aacEncOpen(&enc, 0, stream_channels) == AACENC_OK);
     auto set = [&](AACENC_PARAM key, int value) { assert(aacEncoder_SetParam(enc, key, value) == AACENC_OK); };
@@ -69,7 +69,8 @@ static void check_stream(int ct, int stream_rate, int stream_channels) {
     set(AACENC_SAMPLERATE, stream_rate);
     set(AACENC_CHANNELMODE, stream_channels == 1 ? MODE_1 : MODE_2);
     set(AACENC_BITRATE, 64000 * stream_channels);
-    set(AACENC_GRANULE_LENGTH, ct == 4 ? 1024 : 480);
+    const int frame_samples = announced_samples ? announced_samples : (ct == 4 ? 1024 : 480);
+    set(AACENC_GRANULE_LENGTH, frame_samples);
     set(AACENC_TRANSMUX, TT_MP4_RAW);
     assert(aacEncEncode(enc, nullptr, nullptr, nullptr, nullptr) == AACENC_OK);
     AACENC_InfoStruct info{};
@@ -85,6 +86,7 @@ static void check_stream(int ct, int stream_rate, int stream_channels) {
     AACENC_BufDesc dst{1, &encoded, &output_kind, &capacity, &byte};
     int crossings[2]{}, last[2]{}, measured_samples = 0;
     uint64_t before = 0, after = 0;
+    audio_renderer_set_format(stream_rate, stream_channels, announced_samples);
     for (int frame = 0; frame < 32; ++frame) {
         for (int i = 0; i < static_cast<int>(info.frameLength); ++i) {
             for (int ch = 0; ch < stream_channels; ++ch) {
@@ -100,7 +102,7 @@ static void check_stream(int ct, int stream_rate, int stream_channels) {
         if (frame == 3) audio_renderer_set_enabled(0);
         if (frame == 6) audio_renderer_set_enabled(1);
         audio_renderer_get_stats(&before, nullptr, nullptr);
-        audio_renderer_push_compressed(packet.data(), result.numOutBytes, ct, stream_rate, stream_channels);
+        audio_renderer_push_compressed(packet.data(), result.numOutBytes, ct);
         audio_renderer_get_stats(&after, nullptr, nullptr);
         assert(after - before == static_cast<uint64_t>(input_size) && "decoded access unit must reach phone PCM queue");
         assert(pull && rate == stream_rate && channels == stream_channels);
@@ -124,7 +126,8 @@ static void check_stream(int ct, int stream_rate, int stream_channels) {
         assert(std::abs(crossings[ch] - expected) < 2);
     }
     aacEncClose(&enc);
-    std::printf("PASS phone ct=%d, %d Hz, %d channels: PCM length, channel order and pitch\n", ct, rate, channels);
+    std::printf("PASS phone ct=%d, %d Hz, %d channels, %d samples/frame: PCM length, channel order and pitch\n",
+                ct, rate, channels, frame_samples);
 }
 
 int main() {
@@ -132,6 +135,8 @@ int main() {
     check_stream(4, 44100, 1);
     check_stream(4, 48000, 2);
     check_stream(8, 44100, 2);
+    check_stream(8, 44100, 2, 512);
+    check_stream(8, 44100, 2, 480);
     audio_renderer_destroy();
     check_stream(4, 44100, 2);
     audio_renderer_destroy();

@@ -78,7 +78,9 @@ function phone() {
       this.listener?.(visible);
     }
   };
-  const runtime = { currentWindow: receiverWindow, lifecycle: { setActive() {} } };
+  const runtime = { currentWindow: receiverWindow, lifecycle: {
+    active: false, setActive(active: boolean) { this.active = active; }, settled: () => Promise.resolve()
+  } };
   const Index = runInNewContext(pageClass, {
     picker: { DocumentSaveOptions: class {} },
     systemDateTime: { TimeType: { STARTUP: 0 }, getUptime: () => performance.now() },
@@ -217,6 +219,44 @@ test('idle polling applies a deferred profile even if the disconnect callback is
   p.tick();
   assert.equal(p.starts.at(-1)?.maxFps, 60);
   assert.equal(page.receiverPhase, 'WAITING');
+});
+
+test('polling recovers missed connection notifications and releases the active mirror on disconnect', async () => {
+  const p = phone();
+  const page = p.make();
+  await page.initAndStart();
+  p.native.connections = 1;
+  p.tick();
+  assert.equal(page.connCount, 1);
+  assert.equal(page.receiverPhase, 'CONNECTED');
+  assert.equal(page.uiVisible, true);
+  assert.equal(p.runtime.lifecycle.active, false);
+
+  page.syncSession(true);
+  assert.equal(page.uiVisible, false);
+  assert.equal(p.runtime.lifecycle.active, true);
+  p.native.connections = 0;
+  p.tick();
+  assert.equal(page.connCount, 0);
+  assert.equal(page.receiverPhase, 'WAITING');
+  assert.equal(page.uiVisible, true);
+  assert.equal(p.runtime.lifecycle.active, false);
+});
+
+test('manually stopping cancels native polling immediately and an explicit start restores it', async () => {
+  const p = phone();
+  const page = p.make();
+  await page.initAndStart();
+  page.stopReceiver();
+  assert.equal(page.timer, -1);
+  let reads = 0;
+  const readStats = p.native.getStats.bind(p.native);
+  p.native.getStats = () => { reads++; return readStats(); };
+  p.tick();
+  assert.equal(reads, 0);
+  await page.initAndStart();
+  p.tick();
+  assert.equal(reads, 1);
 });
 
 test('failed PIN-mode save keeps the service stopped and retries from the durable policy', async () => {
@@ -618,11 +658,15 @@ test('short control connections preserve the chosen panel state while a photo st
   p.tick();
   for (const visible of [true, false]) {
     page.setPanelVisible(visible);
-    for (const connections of [1, 0]) {
-      p.native.connections = connections;
-      page.syncSession();
-      assert.equal(page.mediaKind, 'photo');
-      assert.equal(page.uiVisible, visible);
+    for (const refresh of [() => page.syncSession(), p.tick]) {
+      for (const connections of [1, 0]) {
+        p.native.connections = connections;
+        refresh();
+        assert.equal(page.connCount, connections);
+        assert.equal(page.mediaKind, 'photo');
+        assert.equal(page.uiVisible, visible);
+        assert.equal(p.runtime.lifecycle.active, true);
+      }
     }
   }
   photoVisible = false;

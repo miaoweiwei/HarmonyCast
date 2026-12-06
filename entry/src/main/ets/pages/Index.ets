@@ -473,10 +473,10 @@ struct Index {
     }
   }
 
-  private syncSession(mirroring: boolean = this.receiverPhase === "MIRRORING"): void {
-    if (!this.ownsReceiverWindow() || this.receiverPhase === "STOPPED") return;
+  private syncSession(mirroring: boolean = this.receiverPhase === "MIRRORING", connections?: number): boolean {
+    if (!this.ownsReceiverWindow() || this.receiverPhase === "STOPPED") return false;
     // The connection and mirror callbacks can arrive in either order.
-    this.connCount = libentry.getStats().connections;
+    this.connCount = connections ?? libentry.getStats().connections;
     const next = sessionPhase(this.receiverPhase, this.connCount, mirroring);
     if (next !== this.receiverPhase) {
       this.receiverPhase = next;
@@ -497,8 +497,9 @@ struct Index {
       this.lastHeight = 0;
       this.offeredWidth = 0;
       this.offeredHeight = 0;
-      if (this.displayRestartPending || this.namePending) this.restartIfIdle();
+      if (this.displayRestartPending || this.namePending) return this.restartIfIdle();
     }
+    return false;
   }
 
   private sessionStatus(): string {
@@ -640,6 +641,7 @@ struct Index {
   }
 
   private resetStopped(reason: string): void {
+    this.stopStatsTimer();
     this.receiverGeneration++;
     this.clearMediaPresentation();
     this.displayRestartPending = false;
@@ -666,6 +668,7 @@ struct Index {
     this.nativeMessage = "";
     this.lastNativeCompletedId = 0;
     this.pushLog(diagnostics.lastDisconnect);
+    receiverRuntime.lifecycle.settled().then(() => this.refreshDiagnostics());
   }
 
   private choosePairing(): void {
@@ -825,7 +828,12 @@ struct Index {
     this.timer = setInterval(() => {
       if (!this.ownsReceiverWindow()) return;
       const stats: libentry.CastStats = libentry.getStats();
-      if ((this.displayRestartPending || this.namePending) && stats.connections === 0 && this.restartIfIdle()) return;
+      // Callbacks may have been detached while the native service stayed active.
+      // A socket count recovers connect/disconnect, but cannot identify a mirror.
+      if (stats.connections !== this.connCount ||
+        (stats.connections === 0 && (this.displayRestartPending || this.namePending))) {
+        if (this.syncSession(this.receiverPhase === "MIRRORING", stats.connections)) return;
+      }
       if (this.receiverPhase !== "STOPPED") {
         this.refreshDiscovery();
         this.refreshMedia();
@@ -1007,7 +1015,10 @@ struct Index {
           .enabled(!this.exporting).onClick(() => this.exportDiagnostics())
           .margin({ right: 8, bottom: 8 })
         Button("重试会话资源").onClick(() => {
-          if (this.ownsReceiverWindow()) receiverRuntime.lifecycle.retry();
+          if (this.ownsReceiverWindow()) {
+            receiverRuntime.lifecycle.retry();
+            receiverRuntime.lifecycle.settled().then(() => this.refreshDiagnostics());
+          }
         })
           .margin({ right: 8, bottom: 8 })
       }

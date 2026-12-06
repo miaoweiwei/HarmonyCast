@@ -63,8 +63,9 @@ struct AudioState {
     int ct = -1;
     void *alac = nullptr;
     void *aac = nullptr;
-    int input_rate = 0;
-    int input_channels = 0;
+    int input_rate = 44100;
+    int input_channels = 2;
+    int eld_frame_samples = 480;
     uint64_t pcm_bytes = 0;
     uint64_t bytes_dropped = 0;
     uint64_t frames = 0;
@@ -345,19 +346,31 @@ void audio_renderer_push_pcm(const uint8_t *data, size_t len, int sample_rate, i
     check_progress_locked();
 }
 
+void audio_renderer_set_format(int sample_rate, int channels, int samples_per_frame) {
+    std::lock_guard<std::mutex> g(g_audio.lock);
+    const int rate = sample_rate > 0 ? sample_rate : g_audio.input_rate;
+    const int count = channels > 0 ? channels : g_audio.input_channels;
+    const int eld_samples = samples_per_frame == 512 ? 512 : 480;
+    if (rate == g_audio.input_rate && count == g_audio.input_channels &&
+        eld_samples == g_audio.eld_frame_samples) return;
+    g_audio.input_rate = rate;
+    g_audio.input_channels = count;
+    g_audio.eld_frame_samples = eld_samples;
+    clear_decoder_locked();
+}
+
 /* Compressed frame from AirPlay: ct 1 = PCM, 2 = ALAC, 4/8 = AAC / AAC-ELD. */
-void audio_renderer_push_compressed(const uint8_t *data, size_t len, int ct,
-                                    int sample_rate, int channels) {
+void audio_renderer_push_compressed(const uint8_t *data, size_t len, int ct) {
     if (data == nullptr || len == 0) return;
     std::lock_guard<std::mutex> g(g_audio.lock);
-    if ((channels != 1 && channels != 2) || sample_rate <= 0) return;
-    if (g_audio.ct != ct || g_audio.input_rate != sample_rate || g_audio.input_channels != channels) {
+    const int sample_rate = g_audio.input_rate;
+    const int channels = g_audio.input_channels;
+    if (channels != 1 && channels != 2) return;
+    if (g_audio.ct != ct) {
         clear_decoder_locked();
         std::lock_guard<std::mutex> consumer(g_audio.ring_consumer);
         g_audio.ring_read.store(g_audio.ring_write.load(), std::memory_order_release);
         g_audio.ct = ct;
-        g_audio.input_rate = sample_rate;
-        g_audio.input_channels = channels;
     }
     g_audio.frames++;
     if (ct == 2) {
@@ -392,7 +405,7 @@ void audio_renderer_push_compressed(const uint8_t *data, size_t len, int ct,
     }
     if (ct == 4 || ct == 8) {
         if (g_audio.aac == nullptr) {
-            g_audio.aac = aac_raw_decoder_create(ct, sample_rate, channels, ct == 4 ? 1024 : 480);
+            g_audio.aac = aac_raw_decoder_create(ct, sample_rate, channels, ct == 4 ? 1024 : g_audio.eld_frame_samples);
             if (g_audio.aac == nullptr) {
                 OH_LOG_Print(LOG_APP, LOG_ERROR, LOG_DOMAIN, LOG_TAG,
                              "AAC ct=%{public}d decoder create failed", ct);

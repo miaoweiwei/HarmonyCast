@@ -272,15 +272,11 @@ extern "C" void cast_notify_audio_volume(double volume_db) {
     audio_renderer_set_volume_db(volume_db);
 }
 
-static int g_audio_rate = 44100;
-static int g_audio_channels = 2;
-
 extern "C" void cast_notify_audio_format(const cast_audio_format_t *fmt) {
     if (!fmt) {
         return;
     }
-    if (fmt->sample_rate > 0) g_audio_rate = fmt->sample_rate;
-    if (fmt->channels > 0) g_audio_channels = fmt->channels;
+    audio_renderer_set_format(fmt->sample_rate, fmt->channels, fmt->spf);
     EventPayload *p = new EventPayload();
     p->kind = EV_AUDIO_FORMAT;
     p->i0 = fmt->ct;
@@ -297,7 +293,7 @@ extern "C" void cast_notify_audio_frame(const unsigned char *data, int len, int 
     if (!data || len <= 0) {
         return;
     }
-    audio_renderer_push_compressed(data, (size_t) len, ct, g_audio_rate, g_audio_channels);
+    audio_renderer_push_compressed(data, (size_t) len, ct);
 }
 
 extern "C" void cast_notify_audio_flush(void) {
