@@ -1,6 +1,6 @@
 # 证据索引：做过哪些测试、结果与未解决问题
 
-本索引于 2026-12-01 更新。原始报告、设备日志、截图和签名安装包保存在测试开发机的 `validation/` 目录，该目录已被 Git 忽略。仓库保存分机型结论和可复跑的检查入口。
+本索引于 2026-12-06 更新。11 月的原始报告、设备日志、截图和签名安装包保存在测试开发机的 `validation/` 目录，该目录已被 Git 忽略。12 月的云真机报告可在华为开发者中心的「质量和运维 → 云测试」查看。
 
 11 月 19–20 日的手机测试使用 Mate80 Pro（HarmonyOS 7 / API 26）接收 macOS 26.6.2 的原生 AirPlay。设备使用手机热点及开发者账号的设备授权调试证书。
 
@@ -8,7 +8,15 @@
 
 `python3 tools/run_checks.py` 执行当前平台支持的检查。Linux 全量验收使用 `python3 tools/run_checks.py --require-all`，任何跳过项都会导致失败。覆盖范围包括手机生命周期与诊断导出、原生回调、电视接收器的 TCP 回环连接和音频编解码。主机回归中的系统授权、窗口和硬件解码回调使用替身。设备上的真实表现见下一节。[主机依赖及运行说明](../README.md#离线回归) · [构建与回归记录](STATUS.md)
 
-## 2. 真机分项验收（历史结果，不可在仓库复现）
+## 2. 真机分项验收
+
+### 手机版发布签名包
+
+2026-12-06，任务 `FlowCast_100_安装启动_1206` 在 Mate 60 Pro 上运行，报告编号为 `1336475233179348290`。被测文件 `FlowCast-Phone-1.0.0-release-signed.hap` 的 SHA-256 为 `30e47b1f2ccb7fba06ea1e16f37cb4ef48af506d494658761b779dfacb44b084`。[测试结论及范围](STATUS.md#2026-12-06-手机版发布签名包的云真机兼容性)
+
+同日的 `FlowCast_双端接收修复_1206` 任务单独上传了含双发送端交接和手机控制面板修复的 1.0.0 发布签名包，在 Mate X5 上运行。上传文件 `FlowCast-Phone-1.0.0-api22-media-fix-signed.hap` 的 SHA-256 为 `672f1591a3457357f909d3194db98d2b0a58be1592375158f6dc17e7f0ecf548`。[华为云测试报告 1336488281558007197](https://developer.huawei.com/consumer/cn/service/josp/agc/cloud-testing/cn/index.html?_=20261125031048#/newTestReports/agAppStoreReport/1336488281558007197?productId=101653523865795712&ScenesType=28)
+
+### 历史投屏实测
 
 | 主题 | 结论 | 证据（仅本机） |
 | --- | --- | --- |
@@ -37,4 +45,4 @@ Vision 5（NYHS-360A）已安装 API 8 FA 签名调试包。macOS 13.7.7 验证�
 - iPad 等其他发送设备、真实发送端到手机的 HEVC 投屏仍待实测。主机单独用 FFmpeg 回放 H.264 和 HEVC，各 30 帧经过手机解码输入和 SDK 替身后，软件解码的逐帧结果均与原码流一致。Vision 5 当前只接收 H.264 视频。[手机码流回放](../tools/test_video_replay.py) · [电视接收器](../compat/vision5/receiver.cpp)
 - 长时间音视频同步、4K 长期帧率、温度与功耗待测。现有延迟数据覆盖截图时间区间和合成器呈现，实体面板端到端延迟仍待测量。[逐帧取样记录](STATUS.md)
 - 手机外放与耳机听感仅有有限场景的用户反馈。
-- 发行签名、UxPlay GPLv3 与 FDK-AAC 组合许可、AAC 专利仍待发行前确认。[许可说明](../README.md#licensing)
+- Vision 5 的发布签名、UxPlay GPLv3 与 FDK-AAC 组合许可及 AAC 专利仍待发行前确认。[许可说明](../README.md#licensing)

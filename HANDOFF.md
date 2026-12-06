@@ -22,7 +22,7 @@ python3 tools/prepare_deps.py                     # OpenSSL 3.4.4 + FDK-AAC 2.0.
   --mode module -p product=default -p module=entry@default assembleHap --no-daemon
 ```
 
-模板默认生成未签名 HAP。原生代码改动后，可比对包内 `libs/arm64-v8a/libentry.so` 与本次构建剥离符号后的原生库，确认打包版本。真机安装需要开发者账号签名及对应设备的调试授权，签名产物为 `entry/build/default/outputs/default/entry-default-signed.hap`。[构建记录](docs/STATUS.md)
+模板默认生成未签名 HAP。原生代码改动后，可比对包内 `libs/arm64-v8a/libentry.so` 与本次构建剥离符号后的原生库，确认打包版本。使用调试包在真机上开发时，需要开发者账号签名及对应设备的调试授权，签名产物为 `entry/build/default/outputs/default/entry-default-signed.hap`。[构建记录](docs/STATUS.md)
 
 ## 3. 离线回归（改代码后每次必跑）
 
@@ -53,10 +53,10 @@ Linux 上运行 `python3 tools/run_checks.py --require-all`，可要求统一入
 - AirPlay 事件通道已区分 EOF、套接字错误和空闲时收到的数据。空闲时收到对端数据仍会关闭事件通道，尚待真机确认发送端是否依赖此类消息。[事件通道记录](docs/EVIDENCE.md#3-事件通道)
 - 原生分辨率调整的 `eventPort` 当前使用 IPv4 监听并匹配发送端地址，通过普通 TCP 发送 RTSP 请求。这条调整路径要支持 IPv6 或加密事件会话，还需要相应实现。[事件通道源码](entry/src/main/cpp/airplay_events.cpp)
 - Vision 5 已验证 Mac 镜像、扩展桌面和 iPhone 13 镜像。当前候选包仍需在 Mate 80 Pro 复测退后台后断开、分屏继续接收及解锁后重连，在 Vision 5 复测换网重连。iPad、真实发送端到手机的 HEVC 投屏及长期性能仍待验证。[机型与版本记录](docs/STATUS.md)
-- 上架前的依赖许可（UxPlay GPLv3 + FDK-AAC）与发行签名未解决。
+- Vision 5 的发布签名和发行前的依赖许可（UxPlay GPLv3 + FDK-AAC）仍待确认。手机版 1.0.0 的发布签名包已通过云真机安装和启动测试。[已测安装包](docs/EVIDENCE.md#手机版发布签名包)
 
 ## 7. 改动与提交习惯
 
 - 提交前检查 `git status --short`、`git diff --check`，并按第 3 节运行回归，记录跳过项。
-- 不要提交 `validation/` 原始资料、`*.hap`、签名材料、`build-profile.json5`、`local.properties`。
+- `validation/` 原始资料、`*.hap`、签名材料以及仓库根目录的 `build-profile.json5` 和 `local.properties` 仅保存在本机。模块构建配置 `entry/build-profile.json5` 纳入版本管理。
 - 结论要区分“回执成功”与“实际尺寸/听感”，未知原因直接写未知。
