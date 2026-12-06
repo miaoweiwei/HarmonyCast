@@ -1,6 +1,6 @@
 # HarmonyCast
 
-流光易显（FlowCast）让鸿蒙设备接收 Apple 设备的无线投屏。Mate 80 Pro 和华为 Vision 5 已有 Mac 原生镜像、扩展桌面及 iPhone 13 屏幕镜像的真机记录。手机版 1.0.0 的发布签名包在 Mate 60 Pro 上通过了安装和启动测试，后续的双发送端交接修复包在 Mate X5 上通过了全部 34 项兼容性用例。主工程使用 ArkTS/ArkUI、C/C++ 协议核心、系统视频解码和 OHAudio。Stage 包声明支持手机、平板、二合一和电视，仅构建 ARM64 版本。Vision 5 使用独立的 API 8 电视包。iPad 发送端以及其他接收机型的投屏表现仍待验证。[机型与版本记录](docs/STATUS.md)
+流光易显（FlowCast）让鸿蒙设备接收 Apple 设备的无线投屏。Mate 80 Pro 和华为 Vision 5 已有 Mac 原生镜像、扩展桌面及 iPhone 13 屏幕镜像的真机记录。手机版 1.0.1 的内测包在 Mate X5 上通过了全部 34 项兼容性用例，包括安装和启动。主工程使用 ArkTS/ArkUI、C/C++ 协议核心、系统视频解码和 OHAudio。Stage 包声明支持手机、平板、二合一和电视，仅构建 ARM64 版本。Vision 5 使用独立的 API 8 电视包。iPad 发送端以及其他接收机型的投屏表现仍待验证。[机型与版本记录](docs/STATUS.md)
 
 ## 功能与边界
 

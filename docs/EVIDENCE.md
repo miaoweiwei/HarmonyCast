@@ -1,6 +1,6 @@
 # 证据索引：做过哪些测试、结果与未解决问题
 
-本索引于 2026-12-06 更新。11 月的原始报告、设备日志、截图和签名安装包保存在测试开发机的 `validation/` 目录，该目录已被 Git 忽略。12 月的云真机报告可在华为开发者中心的「质量和运维 → 云测试」查看。
+本索引于 2026-12-07 更新。11 月的原始报告、设备日志、截图和签名安装包保存在测试开发机的 `validation/` 目录，该目录已被 Git 忽略。12 月的云真机报告可在华为开发者中心的「质量和运维 → 云测试」查看。
 
 11 月 19–20 日的手机测试使用 Mate80 Pro（HarmonyOS 7 / API 26）接收 macOS 26.6.2 的原生 AirPlay。设备使用手机热点及开发者账号的设备授权调试证书。
 
@@ -15,6 +15,15 @@
 2026-12-06，任务 `FlowCast_100_安装启动_1206` 在 Mate 60 Pro 上运行，报告编号为 `1336475233179348290`。被测文件 `FlowCast-Phone-1.0.0-release-signed.hap` 的 SHA-256 为 `30e47b1f2ccb7fba06ea1e16f37cb4ef48af506d494658761b779dfacb44b084`。[测试结论及范围](STATUS.md#2026-12-06-手机版发布签名包的云真机兼容性)
 
 同日的 `FlowCast_双端接收修复_1206` 任务单独上传了含双发送端交接和手机控制面板修复的 1.0.0 发布签名包，在 Mate X5 上运行。上传文件 `FlowCast-Phone-1.0.0-api22-media-fix-signed.hap` 的 SHA-256 为 `672f1591a3457357f909d3194db98d2b0a58be1592375158f6dc17e7f0ecf548`。[华为云测试报告 1336488281558007197](https://developer.huawei.com/consumer/cn/service/josp/agc/cloud-testing/cn/index.html?_=20261125031048#/newTestReports/agAppStoreReport/1336488281558007197?productId=101653523865795712&ScenesType=28)
+
+手机版 1.0.1（1000001）由提交 `6f74210` 使用官方 API 22 工具链构建并签名。华为已在软件包管理将该 `.app` 标为「仅测试」「已达标」。官方解包工具提取的 HAP 与上传云测的 HAP 逐字节一致。同一提交也通过了官方 API 26 工具链的 Release 构建，两种构建的目标均为 API 22，最低 API 12。
+
+| 1.0.1 文件 | SHA-256 |
+| --- | --- |
+| 内测分发 `.app` | `189fb10d39941823ccb6a59aad07de4cc63ae75bac12b756e67df95495be4a80` |
+| 云真机测试 `.hap` | `b5db47447bc20da98b1d6b71c6b8a612d4a26872553df2583b065a8142e852db` |
+
+任务 `FlowCast_1_0_1_AppTest` 在 Mate X5（ALT-AL10，HarmonyOS 7.0.0.111）上耗时 9 分 14 秒，34 项兼容性用例全部通过，包括安装、启动和卸载。[华为云测试报告 1336502623133671466](https://developer.huawei.com/consumer/cn/service/josp/agc/cloud-testing/cn/index.html?_=20261125031048#/newTestReports/agAppStoreReport/1336502623133671466?productId=101653523865795712&ScenesType=28)
 
 ### 历史投屏实测
 
