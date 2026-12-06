@@ -482,11 +482,14 @@ struct Index {
       this.receiverPhase = next;
       if (next === "MIRRORING") this.clearMediaPresentation();
       receiverRuntime.lifecycle.setActive(next === "MIRRORING" || this.mediaKind !== "");
-      if (!this.uiVisible && next !== "MIRRORING") {
-        this.settingsVisible = false;
-        this.diagnosticsVisible = false;
+      // Short AirPlay control connections can close while direct media stays on screen.
+      if (this.mediaKind === "") {
+        if (!this.uiVisible && next !== "MIRRORING") {
+          this.settingsVisible = false;
+          this.diagnosticsVisible = false;
+        }
+        this.uiVisible = panelVisible(false, next);
       }
-      this.uiVisible = this.mediaKind === "" && panelVisible(false, next);
     }
     if (next === "WAITING") {
       this.clientName = "";
@@ -1232,7 +1235,8 @@ struct Index {
               this.diagnosticsPanel()
             }
             if (this.serviceName.length > 0) {
-              Text(serviceText(this.receiverPhase, this.serviceName, !this.settingsVisible && !this.diagnosticsVisible))
+              Text(serviceText(this.receiverPhase, this.serviceName,
+                this.mediaKind === "" && !this.settingsVisible && !this.diagnosticsVisible))
                 .fontSize(14)
                 .fontColor("#DDDDDD")
             }

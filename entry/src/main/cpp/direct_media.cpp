@@ -224,7 +224,12 @@ extern "C" int direct_media_request(void *connection, const unsigned char *peer,
         if (!start || slideshow_active()) return 409;
         // A player may finish while its sender keeps polling the same socket.
         // Keep ownership of an active movie, a displayed photo or a preload cache.
-        if (!session.connections.empty() &&
+        // Named senders may close every control socket between requests while
+        // continuing to receive playback events on their reverse connection.
+        const bool connected = !session.connections.empty() ||
+            std::any_of(reverse_channels.begin(), reverse_channels.end(),
+                        [](const auto &entry) { return matches(entry.second); });
+        if (connected &&
             ((!session.showing_video && !session.showing_slideshow) || !session.cache.empty() || media_playback().id)) return 409;
     }
 

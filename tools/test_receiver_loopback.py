@@ -146,10 +146,7 @@ def check_info(sock, stream, sequence, name, width, height, fps):
     assert headers['Content-Type'] == 'application/x-apple-binary-plist'
     info = plistlib.loads(read_exact(stream, int(headers['Content-Length'])), fmt=plistlib.FMT_BINARY)
     assert info['name'] == name and info['deviceID'].upper() == DEVICE_ID
-    status, xml = media_request(sock.getpeername()[1], 'GET', '/server-info')
-    assert status == 200
     features = info['features']
-    assert plistlib.loads(xml)['features'] == features
     for bit in (0, 1, 5, 7, 9):  # Direct movie, photo, Classic slideshow, mirroring, audio.
         assert features & (1 << bit), (bit, features)
     for bit in (2, 4):  # Protected movies and reverse-HLS playlists.
@@ -158,6 +155,13 @@ def check_info(sock, stream, sequence, name, width, height, fps):
     assert (display['width'], display['height']) == (width, height), display
     assert (display['widthPixels'], display['heightPixels']) == (width, height), display
     assert display['maxFPS'] == fps and math.isclose(display['refreshRate'], 1 / fps), display
+    return features
+
+
+def check_server_info(port, expected_features):
+    status, xml = media_request(port, 'GET', '/server-info')
+    assert status == 200
+    assert plistlib.loads(xml)['features'] == expected_features
 
 
 # Complete 1x1 PNG, including the compressed pixel and IEND.
@@ -220,12 +224,15 @@ def exercise(executable, folder, name, fps, mode):
             assert media_request(port, 'PUT', '/photo', PNG)[0] == 470
             assert media_request(port, 'POST', '/reverse', Connection='Upgrade', Upgrade='PTTH/1.0')[0] == 470
         with socket.create_connection((LOOPBACK, port), timeout=5) as peer, peer.makefile('rb') as stream:
-            check_info(peer, stream, 1, name, 1920, 1080, fps)
-            assert bridge.stats() == (0, 1 if mode == 0 else 0)
+            features = check_info(peer, stream, 1, name, 1920, 1080, fps)
+            stats = bridge.stats()
+            assert stats == (0, 1 if mode == 0 else 0), stats
             assert bridge.stop_if_idle(1) == 0
             bridge.command(1, 3840, 2160)
             bridge.stats()  # Barrier: the receiver has consumed the display change.
-            check_info(peer, stream, 2, name, 3840, 2160, 30)
+            assert check_info(peer, stream, 2, name, 3840, 2160, 30) == features
+            # This opens a second TCP connection, counted until the receiver consumes its EOF.
+            check_server_info(port, features)
         deadline = time.monotonic() + 5
         while bridge.stats() != (1, 0):
             if time.monotonic() > deadline:
@@ -269,7 +276,8 @@ def exercise_phone(executable, folder, replay_mp4=False):
                 replay_movie(port, folder, lambda: reply(b'u').decode())
                 replay_mp4 = False
             with socket.create_connection((LOOPBACK, port), timeout=5) as peer, peer.makefile('rb') as stream:
-                check_info(peer, stream, 1, 'Loopback Phone', 1920, 1080, 60)
+                features = check_info(peer, stream, 1, 'Loopback Phone', 1920, 1080, 60)
+                check_server_info(port, features)
                 start = time.monotonic()
                 assert command(b'h') == 0
                 assert peer.recv(1) == b'', 'connected sender did not receive EOF'

@@ -604,6 +604,32 @@ test('a direct photo or audio item can own the screen without a mirrored video c
   assert.ok(requests.length >= 2);
 });
 
+test('short control connections preserve the chosen panel state while a photo stays on screen', async () => {
+  const p = phone();
+  const page = p.make();
+  await page.initAndStart();
+  let photoVisible = true;
+  p.native.getMediaSnapshot = (known: number) => {
+    const revision = photoVisible ? 1 : 2;
+    if (revision === known) return undefined;
+    return { revision, kind: photoVisible ? 'photo' : '', imageId: 0, title: '', artist: '',
+      album: '', positionMs: -1, durationMs: -1 };
+  };
+  p.tick();
+  for (const visible of [true, false]) {
+    page.setPanelVisible(visible);
+    for (const connections of [1, 0]) {
+      p.native.connections = connections;
+      page.syncSession();
+      assert.equal(page.mediaKind, 'photo');
+      assert.equal(page.uiVisible, visible);
+    }
+  }
+  photoVisible = false;
+  p.tick();
+  assert.equal(page.uiVisible, true);
+});
+
 test('a stale photo decode after a replacement or backgrounding is released without reaching the screen', async () => {
   const p = phone();
   const page = p.make();
