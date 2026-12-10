@@ -30,6 +30,13 @@ export default class EntryAbility extends UIAbility {
         hilog.warn(DOMAIN, TAG, 'fullscreen: %{public}s', err.message);
       });
       if (deviceInfo.deviceType === 'phone' || deviceInfo.deviceType === 'tablet') {
+        // The receiver controls use a dark backdrop in both system color modes.
+        mainWindow.setWindowSystemBarProperties({
+          statusBarColor: '#00000000',
+          statusBarContentColor: '#FFFFFF'
+        }).catch((err: BusinessError) => {
+          hilog.warn(DOMAIN, TAG, 'status bar: %{public}s', err.message);
+        });
         mainWindow.setPreferredOrientation(window.Orientation.AUTO_ROTATION_RESTRICTED)
           .catch((err: BusinessError) => {
             hilog.warn(DOMAIN, TAG, 'orientation: %{public}s', err.message);

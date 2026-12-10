@@ -178,6 +178,7 @@ struct Index {
   @State nativeMessage: string = "";
   private lastNativeCompletedId: number = 0;
   private canRotate: boolean = deviceInfo.deviceType === "phone" || deviceInfo.deviceType === "tablet";
+  @State controlInsets: Padding = {};
   private timer: number = -1;
   @State namePermission: boolean = false;
   @State requestingName: boolean = false;
@@ -190,6 +191,26 @@ struct Index {
   private removeAvailabilityListener: (() => void) | null = null;
   private resumePending: boolean = false;
 
+  // The media surface fills the window. Only the controls avoid bars and cutouts.
+  private updateControlInsets = (): void => {
+    const win = this.receiverWindow?.mainWindow;
+    if (!win || !this.ownsReceiverWindow()) return;
+    try {
+      const bars = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+      const cutout = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
+      const navigation = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
+      const ui = this.getUIContext();
+      this.controlInsets = {
+        top: ui.px2vp(Math.max(bars.topRect.height, cutout.topRect.height, navigation.topRect.height)),
+        bottom: ui.px2vp(Math.max(bars.bottomRect.height, cutout.bottomRect.height, navigation.bottomRect.height)),
+        left: ui.px2vp(Math.max(bars.leftRect.width, cutout.leftRect.width, navigation.leftRect.width)),
+        right: ui.px2vp(Math.max(bars.rightRect.width, cutout.rightRect.width, navigation.rightRect.width))
+      };
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, "control insets: %{public}s", (e as BusinessError).message);
+    }
+  };
+
   private ownsReceiverWindow(): boolean {
     return this.pageOpen && this.pageOwner === latestPageOwner && this.receiverWindow !== null &&
       this.receiverWindow === receiverRuntime.currentWindow;
@@ -201,6 +222,14 @@ struct Index {
     this.receiverWindow = receiverRuntime.currentWindow;
     hilog.info(DOMAIN, TAG, "Index aboutToAppear");
     if (this.receiverWindow !== null) {
+      if (this.canRotate && this.receiverWindow.mainWindow) {
+        try {
+          this.receiverWindow.mainWindow.on('avoidAreaChange', this.updateControlInsets);
+        } catch (e) {
+          hilog.warn(DOMAIN, TAG, "observe control insets: %{public}s", (e as BusinessError).message);
+        }
+        this.updateControlInsets();
+      }
       this.removeAvailabilityListener = this.receiverWindow.onAvailabilityChange((available: boolean) => {
         this.receiverAvailabilityChanged(available);
       });
@@ -272,6 +301,13 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    if (this.canRotate && this.receiverWindow?.mainWindow) {
+      try {
+        this.receiverWindow.mainWindow.off('avoidAreaChange', this.updateControlInsets);
+      } catch (e) {
+        hilog.warn(DOMAIN, TAG, "release control insets: %{public}s", (e as BusinessError).message);
+      }
+    }
     this.removeAvailabilityListener?.();
     this.removeAvailabilityListener = null;
     this.releaseCallbacks();
@@ -319,17 +355,16 @@ struct Index {
 
   private onUiVisibilityChanged(): void {
     this.refreshDiagnostics();
-    if (!this.canRotate) {
-      return;
-    }
-    const context = this.getUIContext().getHostContext();
-    if (!context) {
-      return;
-    }
-    window.getLastWindow(context).then((win: window.Window) => {
-      if (!this.ownsReceiverWindow()) return;
-      return win.setWindowSystemBarEnable(this.uiVisible ? ['status', 'navigation'] : []);
-    }).catch((e: BusinessError) => {
+    const win = this.receiverWindow?.mainWindow;
+    if (!this.canRotate || !win || !this.ownsReceiverWindow()) return;
+    // A system gesture can briefly reveal the bar over a bright, full-screen video.
+    Promise.all([
+      win.setWindowSystemBarProperties({
+        statusBarColor: this.uiVisible ? '#00000000' : '#B3000000',
+        statusBarContentColor: '#FFFFFF'
+      }),
+      win.setWindowSystemBarEnable(this.uiVisible ? ['status', 'navigation'] : [])
+    ]).catch((e: BusinessError) => {
       hilog.warn(DOMAIN, TAG, "system bars: %{public}s", e.message);
     });
   }
@@ -1035,6 +1070,7 @@ struct Index {
   settingsPanel() {
     Column({ space: 10 }) {
       Button("连接配对码 · " + PAIRING_MODES[this.pinMode])
+        .id("receiverPairingModeButton")
         .backgroundColor(this.pinMode !== 0 ? "#2F6FED" : "#33FFFFFF")
         .enabled(this.pinPolicyLoaded && !this.settingsBusy && !this.confirmingClear && this.connCount === 0)
         .onClick(() => this.choosePairing())
@@ -1223,6 +1259,7 @@ struct Index {
                   .onClick(() => this.toggleLandscape())
               }
               Button("设置")
+                .id("receiverSettingsButton")
                 .margin({ right: 8, bottom: 8 })
                 .backgroundColor("#33FFFFFF")
                 .onClick(() => {
@@ -1274,12 +1311,15 @@ struct Index {
               .backgroundColor("#33FFFFFF")
               .onClick(() => this.toggleDiagnostics())
           }
-          .padding({ left: 28, right: 28, top: 40, bottom: 32 })
+          .padding({ left: 28, right: 28, top: this.canRotate ? 12 : 40, bottom: 32 })
           .width("100%")
           .constraintSize({ maxWidth: 760 })
           .alignItems(HorizontalAlign.Start)
-          .backgroundColor("#B3000000")
+          .backgroundColor(this.canRotate ? Color.Transparent : "#B3000000")
         }
+        .padding(this.controlInsets)
+        .backgroundColor(this.canRotate ? "#B3000000" : Color.Transparent)
+        .edgeEffect(this.canRotate ? EdgeEffect.Spring : EdgeEffect.None, { alwaysEnabled: true })
         .width("100%")
         .height("100%")
       } else if (this.pairingPin.length === 4) {
