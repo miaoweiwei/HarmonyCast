@@ -1,5 +1,5 @@
 /*
- * HarmonyCast - AirPlay receiver for HarmonyOS
+ * FlowCast - AirPlay receiver for HarmonyOS
  * GPLv3: the AirPlay protocol core is UxPlay (https://github.com/FDH2/UxPlay).
  */
 
@@ -21,9 +21,10 @@ import { pairingModeFromSetting, discoveryStatus, panelVisible, sessionPhase, se
 import { ReceiverName } from "../services/ReceiverName";
 import { ReceiverWindow, receiverRuntime } from "../services/ReceiverRuntime";
 
-const TAG: string = "HarmonyCast";
+const TAG: string = "FlowCast";
 const DOMAIN: number = 0x0001;
 const PAIRING_MODES: string[] = ["关闭", "首次连接输码", "每次连接都输码"];
+// Keep the on-disk preference name shared with earlier app versions.
 const PREF_NAME: string = "harmonycast_settings";
 let latestCallbackRegistration: number = 0;
 let latestPageOwner: number = 0;
@@ -581,7 +582,7 @@ struct Index {
       return;
     }
     this.resumePending = false;
-    hilog.info(0x0001, "HarmonyCast", "startReceiver clicked");
+    hilog.info(DOMAIN, TAG, "startReceiver clicked");
     /* Pin the advertised mode for this session. Viewport changes are local only;
      * XComponent stays mounted and onLoad rebinds if ArkUI replaces its surface. */
     this.refreshDisplayModes();
@@ -597,7 +598,7 @@ struct Index {
     this.offeredHeight = 0;
     this.surfaceAspect = advertised.w / advertised.h;
     this.bindSurface();
-    hilog.info(0x0001, "HarmonyCast", "calling libentry.start");
+    hilog.info(DOMAIN, TAG, "calling libentry.start");
     if (this.receiverMac.length === 0) {
       this.receiverMac = this.createReceiverMac();
     }
@@ -616,7 +617,7 @@ struct Index {
       pin: this.pinMode,
       logLevel: 2
     });
-    hilog.info(0x0001, "HarmonyCast", "libentry.start returned " + rc);
+    hilog.info(DOMAIN, TAG, "libentry.start returned " + rc);
     if (rc === 0) {
       this.runningFps = this.targetFps();
       this.displayRestartPending = false;

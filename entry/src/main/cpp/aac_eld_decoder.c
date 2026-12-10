@@ -1,5 +1,5 @@
 /*
- * HarmonyCast - AirPlay receiver for HarmonyOS
+ * FlowCast - AirPlay receiver for HarmonyOS
  * Copyright (C) 2026  HarmonyCast contributors
  *
  * This program is free software: you can redistribute it and/or modify
@@ -32,7 +32,7 @@
 #undef LOG_DOMAIN
 #undef LOG_TAG
 #define LOG_DOMAIN 0x0001
-#define LOG_TAG "HarmonyCast"
+#define LOG_TAG "FlowCast"
 
 typedef struct {
     HANDLE_AACDECODER dec;

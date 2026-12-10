@@ -46,7 +46,7 @@ extern "C" {
 #include "video_decoder.h"
 #include "airplay_events.h"
 
-#define GLUE_LOG_TAG "HarmonyCast"
+#define GLUE_LOG_TAG "FlowCast"
 #define GLUE_LOG_DOMAIN 0x0001
 #define LOGI(...) OH_LOG_Print(LOG_APP, LOG_INFO, GLUE_LOG_DOMAIN, GLUE_LOG_TAG, __VA_ARGS__)
 #define LOGE(...) OH_LOG_Print(LOG_APP, LOG_ERROR, GLUE_LOG_DOMAIN, GLUE_LOG_TAG, __VA_ARGS__)
@@ -416,7 +416,7 @@ static napi_value n_start(napi_env env, napi_callback_info info) {
         cfg.audio_enabled = 1;
         cfg.log_level = 2;
     }
-    cfg.name = name[0] ? name : "HarmonyCast";
+    cfg.name = name;
     cfg.mac = mac[0] ? mac : nullptr;   /* nullptr = host_ohos default device id */
     cfg.keyfile = keyfile[0] ? keyfile : nullptr;
 
@@ -769,7 +769,7 @@ static napi_status prepare_callbacks(napi_env env, napi_value holder, CallbackSe
     napi_status status = napi_create_reference(env, holder, 1, &callbacks->receiver);
     if (status != napi_ok) return status;
     napi_value name;
-    status = napi_create_string_utf8(env, "HarmonyCast callbacks", NAPI_AUTO_LENGTH, &name);
+    status = napi_create_string_utf8(env, "FlowCast callbacks", NAPI_AUTO_LENGTH, &name);
     if (status != napi_ok) return status;
     return napi_create_threadsafe_function(env, nullptr, nullptr, name, 0, 1,
         callbacks, finalize_callbacks, callbacks, event_dispatch, &callbacks->queue);
@@ -822,7 +822,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "setCallbacks", nullptr, n_set_callbacks, nullptr, nullptr, nullptr, napi_default, nullptr },
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
-    LOGI("HarmonyCast native module loaded");
+    LOGI("FlowCast native module loaded");
     return exports;
 }
 
@@ -830,7 +830,7 @@ static napi_module g_module = {
     .nm_version = 1,
     .nm_flags = 0,
     .nm_register_func = Init,
-    .nm_modname = "harmonycast",   /* must match the shared library name */
+    .nm_modname = "harmonycast",   /* Keep the registered name used by existing builds. */
     .nm_priv = nullptr,
     .reserved = { nullptr, nullptr, nullptr, nullptr },
 };

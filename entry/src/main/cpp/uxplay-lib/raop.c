@@ -960,7 +960,7 @@ raop_set_lang(raop_t *raop, const char *lang, const char *lang_subtitles, const 
     raop->lang_system = lang_system;
 }
 
-/* HarmonyCast diagnostic helper: expose the listening fd for debugging. */
+/* FlowCast diagnostic helper: expose the listening fd for debugging. */
 int
 raop_get_server_fd4(raop_t *raop) {
     assert(raop);

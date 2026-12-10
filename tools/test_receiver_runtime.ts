@@ -52,7 +52,7 @@ const backgroundTaskManager = {
 const avSession = {
   PlaybackState: { PLAYBACK_STATE_PLAY: 2 },
   async createAVSession(_context: object, name: string, type: string) {
-    assert.equal(type, 'video'); assert.equal(name, 'HarmonyCast'); state.mediaCreated++;
+    assert.equal(type, 'video'); assert.equal(name, 'FlowCast'); state.mediaCreated++;
     return { async setAVMetadata() {}, async setAVPlaybackState() {}, async activate() {},
       async destroy() {
         if (state.failMedia) throw new Error('media destroy rejected');

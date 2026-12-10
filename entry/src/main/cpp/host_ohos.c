@@ -22,7 +22,7 @@
 /* default device id: 02:48:43:41:53:54 (locally administered, "HC AST") */
 static unsigned char g_hw_addr[HOST_MAX_HWADDR_LEN] = { 0x02, 0x48, 0x43, 0x41, 0x53, 0x54 };
 static int g_hw_addr_len = HOST_MAX_HWADDR_LEN;
-static char g_name[128] = "HarmonyCast";
+static char g_name[128] = HOST_DEFAULT_NAME;
 static char g_pem_path[512] = "";
 
 void host_set_mac_address(const unsigned char *addr, int len)

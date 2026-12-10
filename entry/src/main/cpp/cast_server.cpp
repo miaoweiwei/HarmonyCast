@@ -541,7 +541,7 @@ extern "C" int cast_start(const cast_config_t *config) {
     }
 
     /* remember our identity for DNS-SD */
-    const char *requested_name = (config->name && *config->name) ? config->name : "HarmonyCast";
+    const char *requested_name = (config->name && *config->name) ? config->name : HOST_DEFAULT_NAME;
     if (config->mac) {
         host_parse_mac_address(config->mac);
     }

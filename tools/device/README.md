@@ -33,7 +33,7 @@ python3 tools/device/hc_ui.py tap-toggle --serial "$SERIAL" --index 0
 
 每轮记下接收器型号、系统和应用版本、发送端、所选模式与实际解码尺寸。
 
-`hc_restart.sh` 和 `hc_capture.sh` 用于手机。手机和电视使用同一个包名，重启脚本先停止该包，再启动手机的 `EntryAbility`，对电视执行可能只把应用停掉。已核对 Vision 5 的 API 8 HAP，入口是 `.MainAbility`；电视接收子进程的输出写入应用缓存的 `receiver.log`，手机脚本按 `HarmonyCast` 和主进程 PID 抓取的日志无法覆盖这部分。Vision 5 固件上的 HDC 启动和日志过滤命令仍待真机确认。
+`hc_restart.sh` 和 `hc_capture.sh` 用于手机。手机和电视使用同一个包名，重启脚本先停止该包，再启动手机的 `EntryAbility`，对电视执行可能只把应用停掉。已核对 Vision 5 的 API 8 HAP，入口是 `.MainAbility`；电视接收子进程的输出写入应用缓存的 `receiver.log`，手机脚本按主进程 PID 采集 `FlowCast` 和旧版 `HarmonyCast` 两个标签的日志。电视子进程的日志请在电视端导出。Vision 5 固件上的 HDC 启动和日志过滤命令仍待真机确认。
 
 使用本仓库的 Vision 5 模板复验时，从电视桌面打开「FlowCast」，进入后页面标题为「流光易显」。投屏时按遥控器确认键显示面板，进入「诊断」查看「全部事件」，或点「导出脱敏诊断」保存这一轮的记录。
 

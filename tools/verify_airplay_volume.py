@@ -27,7 +27,7 @@ class Receiver:
     def request(self, method, path="/", body=b"", content_type=None):
         self.sequence += 1
         headers = [f"{method} {path} RTSP/1.0", f"CSeq: {self.sequence}",
-                   "User-Agent: HarmonyCast-volume-regression",
+                   "User-Agent: FlowCast-volume-regression",
                    f"Content-Length: {len(body)}"]
         # raop_handler_info returns early for ANY request carrying Content-Type,
         # so GET /info must omit the header to get initialVolume.

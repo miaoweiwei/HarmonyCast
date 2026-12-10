@@ -7,7 +7,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 
 const DOMAIN: number = 0x0001;
-const TAG: string = 'HarmonyCast';
+const TAG: string = 'FlowCast';
 
 export default class EntryAbility extends UIAbility {
   private abilityForeground: boolean = true;

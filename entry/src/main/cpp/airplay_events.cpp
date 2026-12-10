@@ -49,7 +49,7 @@ public:
         last_close.close_bytes = bytes; last_close.close_kind = kind;
         logger_log(logger, LOGGER_WARNING, "AirPlay event closed session=%u cause=%d errno=%d peek=%d kind=%d", g, reason, error, bytes, kind);
 #ifdef __OHOS__
-        OH_LOG_Print(LOG_APP, LOG_WARN, 0x0001, "HarmonyCast", "event channel closed session=%{public}u cause=%{public}d errno=%{public}d peek=%{public}d kind=%{public}d", g, reason, error, bytes, kind);
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x0001, "FlowCast", "event channel closed session=%{public}u cause=%{public}d errno=%{public}d peek=%{public}d kind=%{public}d", g, reason, error, bytes, kind);
 #endif
     }
     explicit Events(void *l) : logger(static_cast<logger_t *>(l)) {}

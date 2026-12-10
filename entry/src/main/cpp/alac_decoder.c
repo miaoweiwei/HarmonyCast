@@ -1,5 +1,5 @@
 /*
- * HarmonyCast - AirPlay receiver for HarmonyOS
+ * FlowCast - AirPlay receiver for HarmonyOS
  * Minimal Apple Lossless (ALAC) decoder.
  *
  * AirPlay mirroring sends audio as ALAC (ct = 2, 44100/16/2, spf = 352). HarmonyOS

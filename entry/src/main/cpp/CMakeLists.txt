@@ -1,16 +1,23 @@
-# HarmonyCast native build - AirPlay receiver for HarmonyOS.
+# FlowCast native build - AirPlay receiver for HarmonyOS.
 # GPLv3: the protocol core is UxPlay (https://github.com/FDH2/UxPlay).
 cmake_minimum_required(VERSION 3.5.0)
-project(harmonycast)
+project(flowcast)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 17)
 
 set(UX ${CMAKE_CURRENT_SOURCE_DIR}/uxplay-lib)
-get_filename_component(HARMONYCAST_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
-set(HARMONYCAST_DEPS_DIR "${HARMONYCAST_ROOT}/.deps" CACHE PATH "Prepared HarmonyCast dependencies")
-set(OSSL "${HARMONYCAST_DEPS_DIR}/openssl-aarch64")
+get_filename_component(FLOWCAST_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
+# Accept the previous -D option in existing builds. An explicit new path takes precedence.
+if(NOT DEFINED FLOWCAST_DEPS_DIR)
+    if(DEFINED HARMONYCAST_DEPS_DIR)
+        set(FLOWCAST_DEPS_DIR "${HARMONYCAST_DEPS_DIR}")
+    else()
+        set(FLOWCAST_DEPS_DIR "${FLOWCAST_ROOT}/.deps")
+    endif()
+endif()
+set(OSSL "${FLOWCAST_DEPS_DIR}/openssl-aarch64")
 set(PLIST ${CMAKE_CURRENT_SOURCE_DIR}/libplist)
 
 # UxPlay expects these on a POSIX target. HarmonyOS is musl based, so the Linux
@@ -88,7 +95,7 @@ set_target_properties(plist PROPERTIES C_STANDARD 11)
 # Combined-distribution compatibility and patent permissions require review; see THIRD_PARTY_NOTICES.md.
 # HarmonyOS ships no AAC-ELD profile (OH_AACProfile has only LC/HE/HE_V2), but AirPlay
 # mirroring audio arrives as ct=8 AAC-ELD, so we decode it ourselves.
-set(FDK "${HARMONYCAST_DEPS_DIR}/sources/fdk-aac-2.0.3")
+set(FDK "${FLOWCAST_DEPS_DIR}/sources/fdk-aac-2.0.3")
 if(NOT EXISTS "${OSSL}/lib/libcrypto.a" OR NOT EXISTS "${FDK}/libAACdec/include/aacdecoder_lib.h")
     message(FATAL_ERROR "Dependencies missing. Run: python3 tools/prepare_deps.py")
 endif()

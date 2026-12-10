@@ -50,11 +50,14 @@ elif 'start' in args and 'START_MESSAGE' in os.environ:
         self.assertIn('pid=3456', result.stdout)
         self.assertIn(['-t', serial, 'shell', 'aa', 'start', '-a', 'EntryAbility', '-b',
                        'com.miaoweiwei.flowcast'], self.requests())
+        self.assertEqual(self.requests()[-1], ['-t', serial, 'shell', 'hilog', '-x', '-T',
+                                               'FlowCast,HarmonyCast', '-P', '3456'])
         output = self.root / '投屏 log.txt'
         result = self.invoke('hc_capture.sh', serial, '3456', output)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(output.read_text(), '投屏日志\n')
-        self.assertEqual(self.requests()[-1], ['-t', serial, 'shell', 'hilog', '-T', 'HarmonyCast', '-P', '3456'])
+        self.assertEqual(self.requests()[-1], ['-t', serial, 'shell', 'hilog', '-T',
+                                               'FlowCast,HarmonyCast', '-P', '3456'])
 
     def test_disconnected_capture_preserves_previous_log(self):
         output = self.root / 'existing.log'

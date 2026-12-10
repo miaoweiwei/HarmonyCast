@@ -10,6 +10,8 @@ import type { SessionResources } from './SessionLifecycle';
 import { diagnostics } from './Diagnostics';
 import libentry from 'libentry.so';
 
+const TAG: string = 'FlowCast';
+
 // API 26 adds the optional detail code to the cancellation notice.
 interface TaskCancellation extends backgroundTaskManager.ContinuousTaskCancelInfo {
   detailedReason?: number;
@@ -108,7 +110,7 @@ export class ReceiverWindow implements SessionResources {
     try {
       // This represents the real incoming video, not silent audio or a synthetic player.
       if (this.media === null) {
-        this.media = await avSession.createAVSession(context, 'HarmonyCast', 'video');
+        this.media = await avSession.createAVSession(context, 'FlowCast', 'video');
         await this.media.setAVMetadata({ assetId: 'airplay-live', title: 'FlowCast 无线显示' });
         await this.media.setAVPlaybackState({ state: avSession.PlaybackState.PLAYBACK_STATE_PLAY });
         await this.media.activate();
@@ -212,13 +214,13 @@ export class ReceiverWindow implements SessionResources {
   }
 
   private logError(operation: string, error: BusinessError): void {
-    hilog.warn(0x0001, 'HarmonyCast', '%{public}s', diagnostics.event(operation + ' code=' + error.code + ' ' + error.message));
+    hilog.warn(0x0001, TAG, '%{public}s', diagnostics.event(operation + ' code=' + error.code + ' ' + error.message));
   }
 }
 
 export class ReceiverRuntime {
   readonly lifecycle: SessionLifecycle = new SessionLifecycle(null, (message: string) => {
-    hilog.info(0x0001, 'HarmonyCast', '%{public}s', diagnostics.event(message));
+    hilog.info(0x0001, TAG, '%{public}s', diagnostics.event(message));
   });
   private attached: ReceiverWindow | null = null;
   private readonly restoreOff: WeakSet<window.Window> = new WeakSet<window.Window>();

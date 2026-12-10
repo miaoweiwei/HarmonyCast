@@ -1,4 +1,4 @@
-/* HarmonyCast - HarmonyOS AirPlay receiver
+/* FlowCast - HarmonyOS AirPlay receiver
  * Video path: AirPlay mirroring NAL units -> OH_VideoDecoder -> XComponent surface.
  * GPL-3.0-or-later
  */
@@ -24,7 +24,7 @@ namespace {
 constexpr const char *kMimeH264 = "video/avc";
 constexpr const char *kMimeH265 = "video/hevc";
 constexpr uint32_t kLogDomain = 0x0001;
-constexpr const char *kLogTag = "HarmonyCast";
+constexpr const char *kLogTag = "FlowCast";
 
 struct AccessUnit {
     OH_AVCodecBufferFlags flags = AVCODEC_BUFFER_FLAGS_NONE;

@@ -69,6 +69,7 @@ def archive_for(name, item, deps):
 
 
 def extract_source(archive, destination, sha):
+    # Keep the original marker names so existing .deps trees can be reused.
     marker = destination / '.harmonycast-source.json'
     if destination.exists():
         if marker.is_file() and json.loads(marker.read_text())['sha256'] == sha:

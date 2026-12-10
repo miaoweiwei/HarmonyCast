@@ -9,6 +9,7 @@ void host_set_mac_address(const unsigned char *addr, int len);
 const unsigned char *host_get_mac_address(int *len);
 int host_parse_mac_address(const char *str);
 
+#define HOST_DEFAULT_NAME "FlowCast"
 void host_set_name(const char *name);
 const char *host_get_name(void);
 

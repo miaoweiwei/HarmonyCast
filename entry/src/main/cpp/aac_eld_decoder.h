@@ -1,5 +1,5 @@
 /*
- * HarmonyCast - AirPlay receiver for HarmonyOS
+ * FlowCast - AirPlay receiver for HarmonyOS
  * Copyright (C) 2026  HarmonyCast contributors
  *
  * This program is free software: you can redistribute it and/or modify
@@ -16,8 +16,8 @@
  * and drive its raw-access-unit path directly.
  */
 
-#ifndef HARMONYCAST_AAC_ELD_DECODER_H
-#define HARMONYCAST_AAC_ELD_DECODER_H
+#ifndef FLOWCAST_AAC_ELD_DECODER_H
+#define FLOWCAST_AAC_ELD_DECODER_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -52,4 +52,4 @@ void aac_eld_decoder_reset(void *handle);
 }
 #endif
 
-#endif /* HARMONYCAST_AAC_ELD_DECODER_H */
+#endif /* FLOWCAST_AAC_ELD_DECODER_H */

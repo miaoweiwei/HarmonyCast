@@ -1,9 +1,9 @@
-/* HarmonyCast - HarmonyOS AirPlay receiver
+/* FlowCast - HarmonyOS AirPlay receiver
  * Video decoder: OH_VideoDecoder hardware decode rendered into an XComponent surface.
  * GPL-3.0-or-later
  */
-#ifndef HARMONYCAST_VIDEO_DECODER_H
-#define HARMONYCAST_VIDEO_DECODER_H
+#ifndef FLOWCAST_VIDEO_DECODER_H
+#define FLOWCAST_VIDEO_DECODER_H
 
 #include <stdint.h>
 
@@ -35,4 +35,4 @@ void video_decoder_get_stats(int *decoded, int *width, int *height, int *codec);
 }
 #endif
 
-#endif /* HARMONYCAST_VIDEO_DECODER_H */
+#endif /* FLOWCAST_VIDEO_DECODER_H */

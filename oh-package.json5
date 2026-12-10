@@ -1,6 +1,6 @@
 {
   "modelVersion": "5.0.0",
-  "name": "harmonycast",
+  "name": "flowcast",
   "version": "1.0.0",
   "description": "AirPlay receiver for HarmonyOS devices",
   "dependencies": {},

@@ -12,6 +12,8 @@ from hc_ui import HDC_ERROR, check_hdc, hdc_path, require_target, run
 
 
 BUNDLE = 'com.miaoweiwei.flowcast'
+# Older installed builds emit the pre-rename tag. hilog -T accepts a comma-separated list.
+RECEIVER_LOG_TAGS = 'FlowCast,HarmonyCast'
 
 
 def restart(shell):
@@ -27,7 +29,7 @@ def restart(shell):
         check_hdc(result, 'pidof')
         if re.fullmatch(r'[1-9][0-9]*', pid):
             print('pid=' + pid)
-            logs = run([*shell, 'hilog', '-x', '-T', 'HarmonyCast', '-P', pid])
+            logs = run([*shell, 'hilog', '-x', '-T', RECEIVER_LOG_TAGS, '-P', pid])
             check_hdc(logs, 'hilog')
             print('\n'.join(logs.stdout.splitlines()[-40:]))
             return
@@ -40,7 +42,7 @@ def capture(shell, pid, output):
     if not re.fullmatch(r'[1-9][0-9]*', pid):
         raise SystemExit('expected a positive receiver PID')
     print('capturing receiver logs to ' + str(output) + ' (Ctrl-C to stop)', flush=True)
-    with subprocess.Popen([*shell, 'hilog', '-T', 'HarmonyCast', '-P', pid], stdout=subprocess.PIPE) as reader, \
+    with subprocess.Popen([*shell, 'hilog', '-T', RECEIVER_LOG_TAGS, '-P', pid], stdout=subprocess.PIPE) as reader, \
             ExitStack() as files:
         log = None
         try:

@@ -2532,11 +2532,10 @@ const char* libplist_version(void)
 	return PACKAGE_VERSION;
 }
 
-/* HarmonyCast: the OpenStep format reader/writer was removed from the vendored
+/* FlowCast: the OpenStep format reader/writer was removed from the vendored
  * libplist subset (UxPlay only exchanges binary and XML plists), so provide the
  * symbols the dispatcher references. */
-#ifndef HARMONYCAST_NO_OSTEP_STUBS
-#define HARMONYCAST_NO_OSTEP_STUBS
+#if !defined(FLOWCAST_NO_OSTEP_STUBS) && !defined(HARMONYCAST_NO_OSTEP_STUBS)
 void plist_ostep_init(void) { }
 void plist_ostep_deinit(void) { }
 void plist_ostep_set_debug(int debug) { (void) debug; }
