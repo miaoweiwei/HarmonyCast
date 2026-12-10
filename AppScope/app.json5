@@ -2,7 +2,7 @@
   "app": {
     "bundleName": "com.miaoweiwei.flowcast",
     "vendor": "miaoweiwei",
-    "versionCode": 1000002,
+    "versionCode": 1000003,
     "versionName": "1.0.2",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
