@@ -24,6 +24,10 @@ python3 tools/prepare_deps.py                     # OpenSSL 3.4.4 + FDK-AAC 2.0.
 
 模板默认生成未签名 HAP。原生代码改动后，可比对包内 `libs/arm64-v8a/libentry.so` 与本次构建剥离符号后的原生库，确认打包版本。使用调试包在真机上开发时，需要开发者账号签名及对应设备的调试授权，签名产物为 `entry/build/default/outputs/default/entry-default-signed.hap`。[构建记录](docs/STATUS.md)
 
+手机版使用 `-p buildMode=release` 构建时，`CheckReleaseArkVersion` 会在封装 HAP 前检查编译清单的 `module.virtualMachine`。如果看到 `"ark"`，说明 SDK 没有写入 Ark 版本号。请检查构建日志中的 `Cannot get ark version` 或 `spawnSync … EPERM`，确认 Hvigor 使用的 Node 能在同一环境中启动 SDK 的 `ts2abc.js`。恢复子进程执行权限后，用 `hvigorw --mode module -p product=default -p module=entry@default clean` 清理模块并重新打包，让 SDK 生成版本号。
+
+上传前可从最终 `.app` 中取出 `.hap`，用 `unzip -p 文件名.hap module.json` 核对 `module.virtualMachine`。本项目用 API 22 工具链验证过的值为 `ark12.0.2.0`，其他工具链以实际编译结果为准。
+
 ## 3. 离线回归（改代码后每次必跑）
 
 ```sh
